@@ -14,8 +14,6 @@ const MISS: u32 = 0x2c3037
 const WORST: u32 = 0xf0554b
 const BEST: u32 = 0x55d773
 const BAR: u32 = 0x6496ff
-const LOW_MARK: u32 = 0xffa000
-const HIGH_MARK: u32 = 0x50dcdc
 
 /// Simulated attacks per odds update. Bigger setups get fewer runs, so typing stays fluid.
 const MAX_RUNS: u64 = 10000
@@ -189,7 +187,7 @@ priv fn blank() -> Line {
     Line {}
 }
 
-priv fn Line.width(l: Line) -> u64 {
+fn Line.width(l: Line) -> u64 {
     let w: u64 = 0
     for s in l.segs { w += width_of(s.text) }
     w
@@ -552,47 +550,115 @@ priv fn dice_lines(setup: AttackSetup, weapon: Weapon, result: CombatResult, wid
     out
 }
 
-/// One row per outcome, or per range of outcomes when there are more than `room`.
-/// `rolled` is marked if it belongs to these odds.
+/// Add `text` to a line at column `at`, unless it would touch what is already there.
+priv fn put(mut l: Line, at: u64, move text: Seg) {
+    let used = l.width()
+    if used > 0 && at <= used { return }
+    if at > used { l.segs.push(seg(spaces(at - used), INK)) }
+    l.segs.push(text)
+}
+
+/// Where `text` starts when centered on a bar.
+priv fn centered(text: str, start: u64, bar: u64) -> u64 {
+    std.u64.saturating_sub(start + bar / 2, width_of(text) / 2)
+}
+
+/// An upright bar per outcome across the whole width, or per range of outcomes when there are
+/// too many. `rolled` is marked if it belongs to these odds.
 fn chart_lines(odds: Odds, rolled: Option<u64>, width: u64, room: u64) -> Vec<Line> {
     let out: Vec<Line> = []
     if odds.histogram.is_empty() { return out }
     let low = odds.histogram[0].value
-    let high = odds.histogram[odds.histogram.len() - 1].value
-    let span = high - low + 1
-    let step = (span + std.num.max(room, 1) - 1) / std.num.max(room, 1)
-    let shares: Vec<f64> = Vec.filled((span + step - 1) / step, 0.0)
+    let span = odds.histogram[odds.histogram.len() - 1].value - low + 1
+    // A bar needs a column and a gap.
+    let most = std.num.max(width / 2, 1)
+    let step = (span + most - 1) / most
+    let count = (span + step - 1) / step
+    let shares: Vec<f64> = Vec.filled(count, 0.0)
     for b in odds.histogram { shares[(b.value - low) / step] += b.percentage }
-    let top = 0.0
-    for x in shares { if x > top { top = x } }
-    let actual = rolled ?? 0
-    let color = luck_color(odds.percentile(actual))
-    // The last range has the widest label, and may end above the highest outcome.
-    let end = low + shares.len() * step - 1
-    let label_width = width_of(if step == 1 { "$end" } else { "$end–$end" })
-    let space = std.num.max(std.u64.saturating_sub(width, label_width + 40), 8)
-    for i in 0..shares.len() {
-        let from = low + i * step
-        let to = from + step - 1
-        let label = if step == 1 { "$from" } else { "$from–$to" }
-        let is_actual = rolled is .Some(_) && actual >= from && actual <= to
-        let bar = ""
-        // Eighths of a cell keep small shares visible.
-        let eighths = (shares[i] / top * space.to_f64() * 8.0).round().to_u64()
-        for _ in 0..eighths / 8 { bar.push("█") }
-        let part = eighths % 8
-        if part > 0 { bar.push(["▏", "▎", "▍", "▌", "▋", "▊", "▉"][part - 1]) }
-        let l = Line { segs: [
-            seg("${spaces(label_width - width_of(label) + 1)}$label ", if is_actual { color } else { INK }),
-            seg(bar, if is_actual { color } else { BAR }),
-            seg(" ${decimal(shares[i], 1)}%", DIM),
-        ] }
-        if is_actual { l.segs.push(strong("  ◀ your roll", color)) }
-        if odds.p25 >= from && odds.p25 <= to { l.segs.push(seg("  25th", LOW_MARK)) }
-        if odds.p75 >= from && odds.p75 <= to { l.segs.push(seg("  75th", HIGH_MARK)) }
+    let peak: u64 = 0
+    for i in 0..count { if shares[i] > shares[peak] { peak = i } }
+
+    // Equal bars and gaps, with the leftover columns split between both sides.
+    let slot = std.num.clamp(width / count, 1, 16)
+    let bar = std.num.max(slot, 2) - 1
+    let left = std.u64.saturating_sub(width, count * slot) / 2
+    let mine: Option<u64> = Option.None
+    let color = INK
+    if rolled is .Some(n) {
+        color = luck_color(odds.percentile(n))
+        if n >= low && n < low + span { mine = Option.Some((n - low) / step) }
+    }
+
+    // With little room only the bars and their numbers stay.
+    let notes = room >= 9
+    let extra: u64 = if !notes { 1 } else if step > 1 { 5 } else { 4 }
+    let height = std.num.clamp(std.u64.saturating_sub(room, extra), 1, 24)
+    let parts = ["▁", "▂", "▃", "▄", "▅", "▆", "▇"]
+    let row = if notes { height + 1 } else { height }
+    while row > 0 {
+        row -= 1
+        let l = Line {}
+        for i in 0..count {
+            // Eighths of a cell keep small shares visible.
+            let eighths = (shares[i] / shares[peak] * height.to_f64() * 8.0).round().to_u64()
+            if eighths == 0 && shares[i] > 0.0 { eighths = 1 }
+            let start = left + i * slot
+            let is_mine = mine == Option.Some(i)
+            if row * 8 < eighths {
+                let cell = if eighths >= row * 8 + 8 { "█" } else { parts[eighths % 8 - 1] }
+                let text = ""
+                for _ in 0..bar { text.push(cell) }
+                l.segs.push(seg(spaces(start - l.width()), INK))
+                l.segs.push(seg(text, if is_mine { color } else { BAR }))
+            } else if notes && row == (eighths + 7) / 8 && (slot >= 4 || i == peak) {
+                let text = "${decimal(shares[i], if slot >= 6 { 1 } else { 0 })}%"
+                let at = centered(text, start, bar)
+                // Narrow bars can leave no gap before a wide label.
+                if at >= l.width() {
+                    l.segs.push(seg(spaces(at - l.width()), INK))
+                    l.segs.push(seg(text, if is_mine { color } else { DIM }))
+                }
+            }
+        }
         out.push(l)
     }
+
+    let axis = Line {}
+    for i in 0..count {
+        let is_mine = mine == Option.Some(i)
+        let text = "${low + i * step}"
+        put(mut axis, centered(text, left + i * slot, bar), if is_mine { strong(text, color) } else { seg(text, INK) })
+    }
+    out.push(axis)
+    if !notes { return out }
+
+    let from = left + (odds.p25 - low) / step * slot
+    let length = left + (odds.p75 - low) / step * slot + bar - from
+    let label = "usual ${odds.p25}–${odds.p75}"
+    let bracket = Line {}
+    if length >= width_of(label) + 6 {
+        let dashes = length - width_of(label) - 4
+        put(mut bracket, from, seg("╰${dashes_of(dashes / 2)} $label ${dashes_of(dashes - dashes / 2)}╯", DIM))
+    } else {
+        put(mut bracket, from, seg(if length == 1 { "╵" } else { "╰${dashes_of(length - 2)}╯" }, DIM))
+        if from + length + 1 + width_of(label) <= width { put(mut bracket, from + length + 1, seg(label, DIM)) }
+    }
+    out.push(bracket)
+
+    let marker = Line {}
+    if mine is .Some(i) {
+        let at = left + i * slot + bar / 2
+        // The words go to the side with room.
+        if at + 11 <= width { put(mut marker, at, strong("▲ your roll", color)) } else { put(mut marker, std.u64.saturating_sub(at, 10), strong("your roll ▲", color)) }
+    }
+    out.push(marker)
+    if step > 1 { out.push(line("Each bar covers $step results, starting at its number", DIM)) }
     out
+}
+
+priv fn dashes_of(n: u64) -> str {
+    spaces(n).replace(" ", "─")
 }
 
 /// The latest roll: its number, then the dice, or the chart if `chart`.
