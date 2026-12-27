@@ -1,6 +1,6 @@
 # AoS4 Combat Roller (terminal)
 
-A keyboard-driven combat roller for **Age of Sigmar 4th Edition**, written in [Blood](https://github.com/anomalyco/blood). It is a terminal version of the Rust desktop app, with the same rules, unit data and shortcuts.
+A keyboard-driven combat roller for **Age of Sigmar 4th Edition**, written in [Blood](https://github.com/anomalyco/blood). It is a terminal version of the [Rust desktop app](https://github.com/cristopulos/AoSRollingTool), with the same rules, unit data and shortcuts.
 
 - Rolls several weapons at once, each with its own model count
 - Shows average damage and the usual range as you change settings
