@@ -1,0 +1,98 @@
+/// Data model for the Age of Sigmar unit database and the combat records.
+namespace aosroller
+
+/// Critical hit effects triggered by a hit roll of 6.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum CritEffect {
+    AutoWound,
+    ExtraHit,
+    MortalWounds,
+}
+
+@derive(std.Show, std.Json, std.Eq)
+pub struct Weapon {
+    pub name: str,
+    pub range: Option<str> = Option.None,
+    pub attack: str,
+    pub to_hit: u8,
+    pub to_wound: u8,
+    pub rend: i8,
+    pub damage: str,
+    pub crit_hit: Option<CritEffect> = Option.None,
+    pub companion: bool = false,
+    pub mortal_on_hit: bool = false,
+    pub ability: Option<str> = Option.None,
+}
+
+@derive(std.Show, std.Json)
+pub struct Unit {
+    pub id: str,
+    pub name: str,
+    pub faction: str,
+    pub save: u8,
+    pub ward: Option<u8> = Option.None,
+    pub weapons: Vec<Weapon>,
+}
+
+@derive(std.Json)
+pub struct UnitDatabase {
+    pub units: Vec<Unit>,
+}
+
+/// The defender's stats. A save or ward of 7 means none.
+@derive(Copy, Eq, std.Show)
+pub struct Target {
+    pub save: u8 = 4,
+    pub ward: u8 = 7,
+    pub ignores_rend: bool = false,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Phase {
+    Hit,
+    Wound,
+    Save,
+    Damage,
+    Ward,
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct DiceRoll {
+    pub value: u8,
+    pub success: bool,
+    pub is_crit: bool,
+}
+
+@derive(std.Show)
+pub struct VarianceStep {
+    pub results: Vec<u8>,
+    pub total: u64,
+}
+
+pub struct PhaseResult {
+    pub phase: Phase,
+    pub rolls: Vec<DiceRoll>,
+    pub successes: u64,
+    pub failures: u64,
+    pub total_output: u64,
+    pub auto_fails: bool,
+    pub skipped: bool,
+    pub variance_step: Option<VarianceStep> = Option.None,
+    pub crit_extra_count: u64,
+}
+
+pub struct CombatResult {
+    pub phases: Vec<PhaseResult>,
+    pub final_damage: u64,
+    pub mortal_wounds: u64,
+    pub stopped_after_wound: bool,
+    pub total_hits: u64,
+    pub total_wounds: u64,
+}
+
+pub struct WardResult {
+    pub final_damage: u64,
+    pub wounds_saved: u64,
+    pub rolls: Vec<DiceRoll>,
+}

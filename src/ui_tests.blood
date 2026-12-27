@@ -1,0 +1,178 @@
+/// Drives the whole app through a simulated terminal.
+namespace aosroller
+
+struct Driver {
+    u: Ui,
+    app: tui.TestApp<u8>,
+}
+
+priv fn start(cols: u16, rows: u16) -> Driver needs { std.sys.Fs, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text("resources/units.json") catch { _ => "" }
+    let units = match move parse_units(text) { .Ok(list) => list, .Err(_) => [] }
+    let d = Driver { u: Ui.new(move units, "", 42), app: tui.TestApp.new<u8>(cols, rows) }
+    d.show()
+    d
+}
+
+priv fn Driver.show(mut d: Driver) needs { std.tasks.Tasks } {
+    let _ = d.app.draw { mut v => d.u.draw(mut v) }
+}
+
+/// Raw terminal bytes, handled one event at a time and then drawn.
+priv fn Driver.send(mut d: Driver, bytes: str) needs { std.tasks.Tasks } {
+    for ev in d.app.feed_bytes(bytes) { let _ = d.u.on_event(ev, std.bytes.of_str(bytes)) }
+    d.show()
+}
+
+test "a whole attack needs only the keyboard" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = start(120, 40)
+        assert d.app.contains("Attacker or faction")
+        d.send("liberators\r")
+        assert d.app.contains("Liberators") && d.app.contains("1?")
+        d.send("10\r")
+        assert d.u.state.rolls.is_empty()
+        d.send("5^\r")
+        assert d.u.state.rolls.len() == 1
+        assert d.u.state.rolls[0].setup.weapons[0].1 == 10
+        assert d.u.state.target == Target { save: 5, ward: 6 }
+        assert d.app.contains("percentile") && d.app.contains("damage on average")
+        d.send("3\r")
+        assert d.u.state.rolls[1].setup.target.save == 3
+        assert d.app.contains("Earlier: Liberators")
+        d.send("h")
+        assert d.app.contains("Settings changed since this roll")
+    }
+}
+
+test "opening search does not type its shortcut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = start(100, 30)
+        d.u.state.search = Option.None
+        d.send("ac5é")
+        let .Some(s) = d.u.state.search else { assert false; return }
+        assert s.query == "c5é"
+        d.send("\x7f")
+        let .Some(s) = d.u.state.search else { assert false; return }
+        assert s.query == "c5"
+        assert d.u.state.target.save == 4
+    }
+}
+
+test "search moves within its matches and escape closes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = start(100, 12)
+        for _ in 0..12 { d.send("\x1b[B") }
+        let .Some(s) = d.u.state.search else { assert false; return }
+        assert s.cursor == 12
+        let chosen = d.u.state.matches()[12]
+        assert d.app.contains(d.u.state.units[chosen].name)
+        d.send("liberators")
+        for _ in 0..200 { d.send("\x1b[B") }
+        let .Some(s) = d.u.state.search else { assert false; return }
+        assert s.cursor + 1 == d.u.state.matches().len()
+        d.send("\x1b[27u")
+        assert d.u.state.search is .None
+        assert d.app.contains("Choose attacker [A]")
+    }
+}
+
+test "pasted text reaches the search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = start(100, 30)
+        d.send("\x1b[200~liberators\x1b[201~")
+        assert d.app.contains("> liberators")
+    }
+}
+
+test "chart and opponent saves appear" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = start(120, 40)
+        d.send("liberators\r10\r\rv")
+        assert d.app.contains("your roll") && d.app.contains("25th") && d.app.contains("75th")
+        d.send("vo\r")
+        assert d.app.contains("wounds to save on average")
+        assert d.app.contains("wounds, ") && d.app.contains("damage each")
+    }
+}
+
+test "ctrl-c quits and other chords do nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = start(80, 24)
+        for ev in d.app.feed_bytes("\x03") { assert d.u.on_event(ev, []) == tui.Action.Quit }
+        for ev in d.app.feed_bytes("\x1b[118;5u") { assert d.u.on_event(ev, []) == tui.Action.None }
+    }
+}
+
+test "every size draws without a trap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (cols, rows) in [(1u16, 1u16), (4, 2), (20, 8), (60, 16), (80, 24), (101, 24), (102, 30), (200, 60)] {
+            let d = start(cols, rows)
+            d.send("liberators\r10\r\r")
+            d.send("v")
+            d.send("v\x1b[6~\x1b[6~\x1b[5~")
+            assert d.u.state.rolls.len() == 1
+        }
+    }
+}
+
+test "scrolling stops at the last line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = start(60, 16)
+        d.send("liberators\r10\r\r")
+        for _ in 0..50 { d.send("\x1b[6~") }
+        let end = d.u.scroll
+        assert end > 0 && end < 50
+        d.send("\x1b[5~")
+        assert d.u.scroll < end
+        d.send("\r")
+        assert d.u.scroll == 0
+    }
+}
+
+test "big setups get fewer simulations" {
+    let w = Weapon { name: "W", attack: "4", to_hit: 3, to_wound: 3, rend: 0, damage: "1" }
+    let s = AttackSetup { attacker: "", weapons: [(w, 10)], champion_weapons: [], all_weapons_companion: false, target: Target {}, modifiers: Modifiers {}, crit_override: Option.None, all_out_attack: false, opponent_saves: false }
+    assert runs_for(s) == MAX_RUNS
+    s.weapons[0].1 = 200
+    assert runs_for(s) == 1248
+    s.weapons[0].0.attack = "2D6"
+    assert runs_for(s) == MIN_RUNS
+}
+
+test "luck runs from red through amber to green" {
+    assert luck_color(0.0) == WORST && luck_color(50.0) == ACCENT && luck_color(100.0) == BEST
+}
+
+test "chart groups outcomes that do not fit" {
+    let bins: Vec<HistogramBin> = []
+    for v in 0..100 { bins.push(HistogramBin { value: v, count: 1, percentage: 1.0 }) }
+    let odds = Odds { mean: 50.0, p25: 25, p75: 75, histogram: bins }
+    assert chart_lines(odds, Option.Some(99), 80, 100).len() == 100
+    assert chart_lines(odds, Option.Some(99), 80, 12).len() == 12
+    assert chart_lines(odds, Option.Some(99), 80, 0).len() == 1
+}
+
+test "a large screen gets tall buttons and the chart beside the dice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = start(187, 40)
+        d.send("liberators\r10\r")
+        // The odds are drawn before the first roll, without a marker.
+        assert d.app.contains("Chance of each damage") && !d.app.contains("your roll")
+        d.send("\r")
+        assert d.app.contains("your roll") && d.app.contains("Hit 3+") && d.app.contains("▄▄▄")
+        d.send("\r")
+        assert d.app.contains("Earlier: Liberators")
+        d.send("h")
+        assert !d.app.contains("your roll") && d.app.contains("Chance of each damage")
+    }
+}
+
+test "a small screen stays compact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = start(80, 24)
+        d.send("liberators\r10\r\r")
+        assert !d.app.contains("▄▄▄") && !d.app.contains("Chance of each damage")
+        assert d.app.contains("Hit 3+") && d.app.contains("Chart [V]")
+    }
+}

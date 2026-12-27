@@ -1,0 +1,63 @@
+/// Finding, reading and checking the unit file.
+namespace aosroller
+
+struct Loaded {
+    units: Vec<Unit>,
+    /// Problems with files that were skipped, empty if none.
+    problem: str,
+}
+
+/// Parse a unit database and reject dice the engine cannot roll.
+fn parse_units(text: str) -> Result<Vec<Unit>, str> {
+    let db = try { std.json.decode<UnitDatabase>(text)? } catch { std.json.Bad { .. } => { return Result.Err("is not a valid unit file") } }
+    for unit in db.units {
+        for w in unit.weapons {
+            for value in [w.attack.clone(), w.damage.clone()] {
+                if !dice_valid(value) {
+                    return Result.Err("has invalid dice '$value' (${unit.name}, ${w.name})")
+                }
+            }
+        }
+    }
+    Result.Ok(db.units)
+}
+
+/// Where the unit file may be, best first.
+priv fn unit_paths() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let paths: Vec<str> = []
+    if std.sys.Env.var("AOS_UNITS_JSON") is .Some(path) { if !path.is_empty() { paths.push(path) } }
+    paths.push("resources/units.json")
+    let exe = try { std.sys.Fs.resolve("/proc/self/exe")? } catch { std.sys.IoError { .. } => "" }
+    let dir = std.path.parent(exe) catch { std.NotFound { .. } => "" }
+    if !dir.is_empty() {
+        paths.push(std.path.join(dir, "resources/units.json"))
+        paths.push(std.path.join(dir, "../resources/units.json"))
+    }
+    paths
+}
+
+/// The first usable unit file. A broken file is reported and the next one tried.
+fn load_units() -> Loaded needs { std.sys.Env, std.sys.Fs } {
+    let problem = ""
+    let asked = std.sys.Env.var("AOS_UNITS_JSON") ?? ""
+    for path in unit_paths() {
+        let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            if path == asked { problem = "$path was not found." }
+            continue
+        }
+        let text = try { Result<str, str>.Ok(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => Result<str, str>.Err("could not be read"),
+            std.Malformed { .. } => Result<str, str>.Err("is not text"),
+        }
+        let parsed = match text {
+            .Ok(t) => parse_units(t),
+            .Err(e) => Result<Vec<Unit>, str>.Err(e),
+        }
+        match move parsed {
+            .Ok(units) => { return Loaded { units, problem } },
+            .Err(e) => { problem = "$path $e." },
+        }
+    }
+    Loaded { units: [], problem }
+}

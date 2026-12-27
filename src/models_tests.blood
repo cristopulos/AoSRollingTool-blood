@@ -1,0 +1,47 @@
+namespace aosroller
+
+test "unit json parses crit effects with payload and defaults" {
+    let json = r#"{
+        "units": [{
+            "id": "all_crits",
+            "name": "All Crits",
+            "faction": "Test",
+            "save": 4,
+            "ward": null,
+            "weapons": [
+                {"name": "AutoWound", "attack": "1", "to_hit": 4, "to_wound": 4, "rend": 0, "damage": "1", "crit_hit": {"type": "auto_wound"}},
+                {"name": "ExtraHit", "attack": "1", "to_hit": 4, "to_wound": 4, "rend": 0, "damage": "1", "crit_hit": {"type": "extra_hit"}},
+                {"name": "MWDice", "attack": "1", "to_hit": 4, "to_wound": 4, "rend": 0, "damage": "1", "crit_hit": {"type": "mortal_wounds", "value": "D6"}},
+                {"name": "MWNull", "attack": "1", "to_hit": 4, "to_wound": 4, "rend": 0, "damage": "1", "crit_hit": {"type": "mortal_wounds", "value": null}},
+                {"name": "Plain", "attack": "3", "to_hit": 4, "to_wound": 4, "rend": -1, "damage": "1", "crit_hit": null}
+            ]
+        }, {
+            "id": "ward_unit", "name": "Ward Unit", "faction": "Test", "save": 4, "ward": 5, "weapons": []
+        }]
+    }"#
+    let db = try { std.json.decode<UnitDatabase>(json)? } catch { std.json.Bad { .. } => { assert false; UnitDatabase { units: [] } } }
+    assert db.units.len() == 2
+    let weapons = db.units[0].weapons
+    assert weapons.len() == 5
+    assert weapons[0].crit_hit is .Some(CritEffect.AutoWound)
+    assert weapons[1].crit_hit is .Some(CritEffect.ExtraHit)
+    assert weapons[2].crit_hit is .Some(CritEffect.MortalWounds)
+    assert weapons[3].crit_hit is .Some(CritEffect.MortalWounds)
+    assert weapons[4].crit_hit is .None
+    assert weapons[4].companion == false
+    assert weapons[4].mortal_on_hit == false
+    assert weapons[4].ability is .None
+    assert db.units[1].ward is .Some(5)
+}
+
+test "shipped units database loads" {
+    provide { std.sys.Host } {
+    let content = try { std.sys.Fs.read_text("resources/units.json")? } catch { _ => "" }
+    assert content.len() > 0
+    let db = try { std.json.decode<UnitDatabase>(content)? } catch { std.json.Bad { .. } => { assert false; UnitDatabase { units: [] } } }
+    assert db.units.len() > 1000
+    for unit in db.units {
+        assert unit.save >= 2u8
+    }
+    }
+}

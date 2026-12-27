@@ -1,0 +1,487 @@
+/// Application state and actions (no drawing): setup, search, modifiers, roll history.
+namespace aosroller
+
+pub const MAX_MODELS: u64 = 200u64
+pub const MAX_HEALTH: u64 = 99u64
+pub const MAX_RECENT_UNITS: u64 = 10u64
+pub const MAX_RECENT_TARGETS: u64 = 6u64
+pub const MAX_ROLLS: u64 = 20u64
+
+@derive(Copy, Eq, std.Show)
+pub enum Modifier {
+    Hit,
+    Wound,
+    Rend,
+    Damage,
+    Attacks,
+    Save,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Field {
+    Models,
+    Health,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Action {
+    OpenSearch,
+    Roll,
+    MoveCursor(i64),
+    ToggleWeapon,
+    ChangeModels(i64),
+    Edit(Field),
+    Digit(u8),
+    Backspace,
+    FinishEdit,
+    Save(u8),
+    Ward(u8),
+    Modify(Modifier, i8),
+    ResetModifiers,
+    ToggleChampion,
+    ToggleAllOutAttack,
+    ToggleBuffs,
+    ToggleIgnoreRend,
+    ToggleOpponentSaves,
+    CycleCrit,
+    NextRecentTarget,
+    ToggleChart,
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct WeaponChoice {
+    pub used: bool = true,
+    pub models: u64 = 1,
+    pub buffed: bool = true,
+    pub champion: bool = false,
+}
+
+pub struct Edit {
+    pub field: Field,
+    pub text: str,
+}
+
+pub struct Search {
+    pub query: str = "",
+    pub cursor: u64 = 0,
+}
+
+pub struct Rolled {
+    pub setup: AttackSetup,
+    pub results: Vec<CombatResult>,
+    pub total: u64,
+}
+
+pub struct State {
+    pub units: Vec<Unit>,
+    pub attacker: Option<u64> = Option.None,
+    pub weapons: Vec<WeaponChoice> = Vec.new<WeaponChoice>(),
+    pub cursor: u64 = 0,
+    pub modifiers: Modifiers = Modifiers {},
+    pub crit_override: Option<CritEffect> = Option.None,
+    pub target: Target = Target {},
+    pub health: u64 = 0,
+    pub all_out_attack: bool = false,
+    pub opponent_saves: bool = false,
+    pub show_chart: bool = false,
+    pub edit: Option<Edit> = Option.None,
+    pub search: Option<Search> = Option.None,
+    pub recent_targets: Vec<Target> = Vec.new<Target>(),
+    recent_units: Vec<u64> = Vec.new<u64>(),
+    remembered: Map<u64, Vec<WeaponChoice>> = Map.new<u64, Vec<WeaponChoice>>(),
+    pub rolls: Vec<Rolled> = Vec.new<Rolled>(),
+    pub rng: std.rand.Rng,
+}
+
+pub fn State.new(move units: Vec<Unit>, seed: u64) -> State {
+    State {
+        units,
+        search: Option.Some(Search {}),
+        rng: std.rand.seeded(seed),
+    }
+}
+
+pub fn State.attacker_index(state: State) -> Option<u64> {
+    state.attacker
+}
+
+pub fn State.attacker_unit(state: State) -> Option<Unit> {
+    if state.attacker is .Some(i) { return Option.Some(state.units[i].clone()) }
+    Option.None
+}
+
+pub fn State.setup(state: State) -> Option<AttackSetup> {
+    let .Some(unit_index) = state.attacker else { return Option.None }
+    let unit = state.units[unit_index]
+    let all_weapons_companion = true
+    for w in unit.weapons {
+        if !w.companion { all_weapons_companion = false }
+    }
+    let weapons = Vec.new<(Weapon, u64)>()
+    let champion_weapons = Vec.new<bool>()
+    for i in 0..unit.weapons.len() {
+        if i >= state.weapons.len() { break }
+        let choice = state.weapons[i]
+        if !choice.used { continue }
+        let companion = !choice.buffed
+        let weapon = unit.weapons[i].clone()
+        weapon.companion = companion
+        weapons.push((weapon, choice.models))
+        champion_weapons.push(choice.champion && (!companion || all_weapons_companion))
+    }
+    if weapons.is_empty() { return Option.None }
+    Option.Some(AttackSetup {
+        attacker: unit.name.clone(),
+        weapons,
+        champion_weapons,
+        all_weapons_companion,
+        target: state.target,
+        modifiers: state.modifiers,
+        crit_override: state.crit_override,
+        all_out_attack: state.all_out_attack,
+        opponent_saves: state.opponent_saves,
+    })
+}
+
+pub fn State.apply(mut state: State, action: Action) {
+    match action {
+        .Digit(_) | .Backspace => {},
+        _ => { state.edit = Option.None },
+    }
+    match action {
+        .OpenSearch => { state.search = Option.Some(Search { query: "", cursor: 0 }) },
+        .Roll => state.roll(),
+        .MoveCursor(by) => {
+            if !state.weapons.is_empty() {
+                let raw = state.cursor.to_i64() + by
+                let max = (state.weapons.len() - 1u64).to_i64()
+                state.cursor = (if raw < 0i64 { 0i64 } else if raw > max { max } else { raw }).to_u64()
+            }
+        },
+        .ToggleWeapon => { let c = state.cursor; state.toggle_weapon(c) },
+        .ChangeModels(by) => { let c = state.cursor; state.change_models(c, by) },
+        .Edit(field) => {
+            if field == Field.Health || !state.weapons.is_empty() {
+                state.edit = Option.Some(Edit { field, text: "" })
+            }
+        },
+        .Digit(digit) => state.type_digit(digit),
+        .Backspace => state.type_backspace(),
+        .FinishEdit => {},
+        .Save(save) => { state.target.save = save },
+        .Ward(ward) => { state.target.ward = ward },
+        .Modify(which, by) => state.modify(which, by),
+        .ResetModifiers => state.reset_modifiers(),
+        .ToggleBuffs => {
+            if state.cursor < state.weapons.len() {
+                state.weapons[state.cursor].buffed = !state.weapons[state.cursor].buffed
+            }
+        },
+        .ToggleChampion => { let c = state.cursor; state.toggle_champion(c) },
+        .ToggleAllOutAttack => { state.all_out_attack = !state.all_out_attack },
+        .ToggleIgnoreRend => { state.target.ignores_rend = !state.target.ignores_rend },
+        .ToggleOpponentSaves => { state.opponent_saves = !state.opponent_saves },
+        .CycleCrit => {
+            state.crit_override = match state.crit_override {
+                .None => Option.Some(CritEffect.AutoWound),
+                .Some(CritEffect.AutoWound) => Option.Some(CritEffect.ExtraHit),
+                .Some(CritEffect.ExtraHit) => Option.Some(CritEffect.MortalWounds),
+                .Some(CritEffect.MortalWounds) => Option.None,
+            }
+        },
+        .NextRecentTarget => {
+            if !state.recent_targets.is_empty() {
+                let current: Option<u64> = Option.None
+                for i in 0..state.recent_targets.len() {
+                    if state.recent_targets[i] == state.target { current = Option.Some(i); break }
+                }
+                let next = match current {
+                    .Some(i) => (i + 1u64) % state.recent_targets.len(),
+                    .None => 0u64,
+                }
+                state.target = state.recent_targets[next]
+            }
+        },
+        .ToggleChart => { state.show_chart = !state.show_chart },
+    }
+}
+
+pub fn State.reset_modifiers(mut state: State) {
+    state.modifiers = Modifiers {}
+    state.crit_override = Option.None
+    state.all_out_attack = false
+    if state.attacker is .Some(unit_index) {
+        for i in 0..state.weapons.len() {
+            if i < state.units[unit_index].weapons.len() {
+                state.weapons[i].buffed = !state.units[unit_index].weapons[i].companion
+            }
+        }
+    }
+}
+
+pub fn State.modify(mut state: State, which: Modifier, by: i8) {
+    match which {
+        .Hit => {
+            let cur = state.modifiers.hit.to_i16() + by.to_i16()
+            state.modifiers.hit = (if cur < -2i16 { -2i16 } else if cur > 1i16 { 1i16 } else { cur }).to_i8()
+        },
+        .Wound => {
+            let cur = state.modifiers.wound.to_i16() + by.to_i16()
+            state.modifiers.wound = (if cur < -1i16 { -1i16 } else if cur > 1i16 { 1i16 } else { cur }).to_i8()
+        },
+        .Rend => {
+            let cur = state.modifiers.rend.to_i16() + by.to_i16()
+            state.modifiers.rend = (if cur < -3i16 { -3i16 } else if cur > 3i16 { 3i16 } else { cur }).to_i8()
+        },
+        .Damage => {
+            let cur = state.modifiers.damage.to_i16() + by.to_i16()
+            state.modifiers.damage = (if cur < -3i16 { -3i16 } else if cur > 3i16 { 3i16 } else { cur }).to_i8()
+        },
+        .Attacks => {
+            let cur = state.modifiers.attacks.to_i16() + by.to_i16()
+            state.modifiers.attacks = (if cur < -3i16 { -3i16 } else if cur > 3i16 { 3i16 } else { cur }).to_i8()
+        },
+        .Save => {
+            let cur = state.modifiers.save.to_i16() + by.to_i16()
+            let capped = if cur > 1i16 { 1i16 } else if cur < -128i16 { -128i16 } else { cur }
+            state.modifiers.save = capped.to_i8()
+        },
+    }
+}
+
+pub fn State.toggle_weapon(mut state: State, index: u64) {
+    state.edit = Option.None
+    if index < state.weapons.len() {
+        state.weapons[index].used = !state.weapons[index].used
+        state.cursor = index
+    }
+}
+
+pub fn State.change_models(mut state: State, index: u64, by: i64) {
+    state.edit = Option.None
+    if index < state.weapons.len() {
+        let raw = state.weapons[index].models.to_i64() + by
+        let clamped: i64 = if raw < 1i64 { 1i64 } else if raw > MAX_MODELS.to_i64() { MAX_MODELS.to_i64() } else { raw }
+        state.weapons[index].models = clamped.to_u64()
+        state.weapons[index].used = true
+        state.cursor = index
+    }
+}
+
+pub fn State.champion_allowed(state: State, index: u64) -> bool {
+    let .Some(unit_index) = state.attacker else { return false }
+    if index >= state.weapons.len() { return false }
+    if state.weapons[index].buffed { return true }
+    for w in state.units[unit_index].weapons {
+        if !w.companion { return false }
+    }
+    true
+}
+
+pub fn State.champion_active(state: State, index: u64) -> bool {
+    state.champion_allowed(index) && index < state.weapons.len() && state.weapons[index].champion
+}
+
+pub fn State.toggle_champion(mut state: State, index: u64) {
+    state.edit = Option.None
+    if state.champion_allowed(index) {
+        if index < state.weapons.len() {
+            state.weapons[index].champion = !state.weapons[index].champion
+        }
+    } else if index < state.weapons.len() {
+        state.weapons[index].champion = false
+    }
+    if index < state.weapons.len() {
+        state.cursor = index
+    }
+}
+
+priv fn edit_text_for(field: Field, text: str) -> (u64, Option<u64>) {
+    let parsed = std.num.parse_u64(text) catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX }
+    if field == Field.Health {
+        let health = if parsed == std.u64.MAX { 0u64 } else if parsed > MAX_HEALTH { MAX_HEALTH } else { parsed }
+        return (health, Option.None)
+    }
+    if parsed != std.u64.MAX && parsed > 0u64 {
+        let models = if parsed > MAX_MODELS { MAX_MODELS } else { parsed }
+        return (0u64, Option.Some(models))
+    }
+    (0u64, Option.None)
+}
+
+pub fn State.type_edit(mut state: State, digit: Option<u8>) {
+    if state.edit is .None { return }
+    let field = match state.edit {
+        .Some(e) => e.field,
+        .None => { return },
+    }
+    let old_text = match state.edit {
+        .Some(e) => e.text.clone(),
+        .None => "",
+    }
+    let new_text = ""
+    if digit is .Some(d) {
+        if old_text.len() < 3u64 {
+            new_text.push(old_text)
+            std.text.push_u64(mut new_text, d.to_u64())
+        } else {
+            new_text.push(old_text)
+        }
+    } else {
+        if old_text.len() > 0u64 {
+            let keep = old_text.len() - 1u64
+            new_text.push(old_text[0..keep].clone())
+        }
+    }
+    let (health, models) = edit_text_for(field, new_text)
+    state.edit = Option.Some(Edit { field, text: new_text.clone() })
+    if field == Field.Health {
+        state.health = health
+    } else if models is .Some(m) && state.cursor < state.weapons.len() {
+        state.weapons[state.cursor].models = m
+        state.weapons[state.cursor].used = true
+    }
+}
+
+pub fn State.type_digit(mut state: State, digit: u8) {
+    state.type_edit(Option.Some(digit))
+}
+
+pub fn State.type_backspace(mut state: State) {
+    state.type_edit(Option.None)
+}
+
+priv fn State.search_query(state: State) -> str {
+    match state.search {
+        .Some(s) => s.query.clone(),
+        .None => "",
+    }
+}
+
+priv fn State.unit_armed(state: State, index: u64) -> bool {
+    !state.units[index].weapons.is_empty()
+}
+
+priv fn str_compare(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+struct FoundUnit {
+    rank: u64,
+    name: str,
+    index: u64,
+}
+
+/// Units matching the search, best first. Recent units lead an empty search.
+pub fn State.matches(state: State) -> Vec<u64> {
+    let query = std.text.lower(state.search_query())
+    if query.trim().is_empty() {
+        let recent = Vec.new<u64>()
+        for r in state.recent_units {
+            if state.attacker != Option.Some(r) { recent.push(r) }
+        }
+        for r in state.recent_units {
+            if state.attacker == Option.Some(r) { recent.push(r) }
+        }
+        let rest = Vec.new<u64>()
+        for i in 0..state.units.len() {
+            if state.unit_armed(i) && !recent.contains(i) { rest.push(i) }
+        }
+        rest.sort_by { a, b =>
+            let fa = state.units[a].faction
+            let fb = state.units[b].faction
+            let by_faction = str_compare(fa, fb)
+            if by_faction == Ordering.Equal { str_compare(state.units[a].name, state.units[b].name) } else { by_faction }
+        }
+        for r in rest { recent.push(r) }
+        return recent
+    }
+    let words = std.text.split_whitespace(query)
+    let found = Vec.new<FoundUnit>()
+    for i in 0..state.units.len() {
+        if !state.unit_armed(i) { continue }
+        let name = std.text.lower(state.units[i].name)
+        let faction = std.text.lower(state.units[i].faction)
+        let all = for w in words {
+            if !(name.contains(w) || faction.contains(w)) { break false }
+        } else { true }
+        if !all { continue }
+        let first = words[0]
+        let rank = 2u64
+        if name.starts_with(first) {
+            rank = 0u64
+        } else {
+            let matched = false
+            for piece in name.split(" ") {
+                for sub in piece.split("-") {
+                    if sub.starts_with(first) { matched = true; break }
+                }
+                if matched { break }
+            }
+            if matched { rank = 1u64 }
+        }
+        found.push(FoundUnit { rank, name, index: i })
+    }
+    found.sort_by { a, b =>
+        if a.rank != b.rank { if a.rank < b.rank { .Less } else { .Greater } }
+        else if a.name != b.name { str_compare(a.name, b.name) }
+        else if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+    }
+    let out = Vec.with_capacity<u64>(found.len())
+    for f in found { out.push(f.index) }
+    out
+}
+
+pub fn State.is_recent(state: State, unit: u64) -> bool {
+    state.recent_units.contains(unit)
+}
+
+/// Choose an attacker, restoring its weapons if it was used before.
+pub fn State.choose(mut state: State, unit: u64) {
+    if unit >= state.units.len() { return }
+    state.remember_weapons()
+    state.search = Option.None
+    state.attacker = Option.Some(unit)
+    state.cursor = 0u64
+    let recent: Vec<u64> = [unit]
+    for i in state.recent_units {
+        if i != unit && recent.len() < MAX_RECENT_UNITS { recent.push(i) }
+    }
+    state.recent_units = recent
+    let remembered = state.remembered.lookup(unit)
+    if remembered is .Some(ws) {
+        state.weapons = ws.clone()
+        state.edit = Option.None
+    } else {
+        state.weapons = Vec.with_capacity<WeaponChoice>(state.units[unit].weapons.len())
+        for i in 0..state.units[unit].weapons.len() {
+            state.weapons.push(WeaponChoice { used: i == 0u64, models: 1u64, buffed: true, champion: false })
+        }
+        state.edit = Option.Some(Edit { field: Field.Models, text: "" })
+    }
+    state.reset_modifiers()
+}
+
+priv fn State.remember_weapons(mut state: State) {
+    if state.attacker is .Some(unit) {
+        state.remembered.insert(unit, state.weapons.clone())
+    }
+}
+
+pub fn State.roll(mut state: State) {
+    let setup_opt = state.setup()
+    let .Some(setup) = setup_opt else { return }
+    let target = state.target
+    let recent: Vec<Target> = [target]
+    for t in state.recent_targets {
+        if t != target && recent.len() < MAX_RECENT_TARGETS { recent.push(t) }
+    }
+    state.recent_targets = recent
+    let results = setup.roll(mut state.rng)
+    let total = setup.total(results.view_of())
+    state.rolls.push(Rolled { setup, results, total })
+    if state.rolls.len() > MAX_ROLLS {
+        let n = state.rolls.len()
+        state.rolls = state.rolls.slice(1u64, n)
+    }
+}

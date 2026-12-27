@@ -1,0 +1,54 @@
+namespace aosroller
+
+priv fn parse_dice_string(mut r: std.rand.Rng, input: str) -> Option<u8> {
+    let .Some(spec) = parse_dice_spec_static(input) else { return Option.None }
+    Option.Some(roll_spec(mut r, spec))
+}
+
+test "dice parsing accepts supported expressions" {
+    assert dice_valid("5")
+    assert dice_valid("D6")
+    assert dice_valid("2d6+3")
+    assert dice_valid("d3-1")
+    assert !dice_valid("D8")
+    assert !dice_valid("XYZ")
+    assert !dice_valid("")
+}
+
+test "fixed dice parse deterministically" {
+    let rng = std.rand.seeded(1u64)
+    assert parse_dice_string(mut rng, "5") == Option.Some(5u8)
+    assert parse_dice_string(mut rng, "0") == Option.Some(0u8)
+    assert parse_dice_string(mut rng, "D8") is .None
+}
+
+test "dice modifiers stay in range and never fall below one" {
+    let rng = std.rand.seeded(42u64)
+    for _ in 0..200 {
+        let v = parse_dice_string(mut rng, "D3+2") ?? 0u8
+        assert v >= 3 && v <= 5
+    }
+    for _ in 0..200 {
+        assert (parse_dice_string(mut rng, "D3-1") ?? 0u8) >= 1
+    }
+    assert parse_dice_string(mut rng, "D3-3") == Option.Some(1u8)
+    assert parse_dice_string(mut rng, "D6-6") == Option.Some(1u8)
+    assert parse_dice_string(mut rng, "D6+32767") == Option.Some(255u8)
+}
+
+test "apply modifier folds dice constants and clamps fixed values" {
+    assert apply_modifier("D3", 2i8) == "D3+2"
+    assert apply_modifier("D3+3", 1i8) == "D3+4"
+    assert apply_modifier("D6+1", -1i8) == "D6"
+    assert apply_modifier("2", 1i8) == "3"
+    assert apply_modifier("2", -1i8) == "1"
+    assert apply_modifier("D6+2", -1i8) == "D6+1"
+    assert apply_modifier("2", -5i8) == "1"
+}
+
+test "percentile value picks rounded index" {
+    let samples = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert percentile_value(samples, 0.0) == 1
+    assert percentile_value(samples, 0.5) == 6
+    assert percentile_value(samples, 1.0) == 10
+}

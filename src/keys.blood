@@ -1,0 +1,121 @@
+/// Keyboard shortcuts for the main screen.
+namespace aosroller
+
+const CHORD_MODS: u8 = terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META
+
+/// A key press reduced to what the shortcuts need.
+@derive(Copy)
+struct Press {
+    /// The key itself, unshifted.
+    key: u32,
+    /// The digit on this key, whatever the layout or Shift makes it type.
+    digit: Option<u8>,
+    shift: bool,
+    repeat: bool,
+    /// Ctrl, Alt or a similar modifier is held.
+    chord: bool,
+}
+
+priv fn digit_of(key: u32) -> Option<u8> {
+    if key >= '0' && key <= '9' { Option.Some((key - '0').to_u8()) } else { Option.None }
+}
+
+/// Terminals without the Kitty protocol send only the typed symbol. On a US layout
+/// these are Shift plus a digit.
+priv fn us_shifted_digit(code: u32) -> Option<u8> {
+    match code {
+        '!' => Option.Some(1),
+        '@' => Option.Some(2),
+        '#' => Option.Some(3),
+        '$' => Option.Some(4),
+        '%' => Option.Some(5),
+        '^' => Option.Some(6),
+        '&' => Option.Some(7),
+        '*' => Option.Some(8),
+        '(' => Option.Some(9),
+        ')' => Option.Some(0),
+        _ => Option.None,
+    }
+}
+
+/// The press in `ev`, or `None` for releases and anything that is not a key.
+fn press_of(ev: terminal.Event) -> Option<Press> {
+    if ev is terminal.Event.Key { code, mods, kind, key, us_key } {
+        if kind == terminal.KEY_RELEASE { return Option.None }
+        let upper = code >= 'A' && code <= 'Z'
+        let bare = if key != 0 { key } else if upper { code + 32 } else { code }
+        let press = Press {
+            key: bare,
+            digit: Option.None,
+            // Basic terminals send only the capital. Caps lock looks the same, as the decoder drops it.
+            shift: (mods & terminal.MOD_SHIFT) != 0 || upper,
+            repeat: kind == terminal.KEY_REPEAT,
+            chord: (mods & CHORD_MODS) != 0,
+        }
+        if digit_of(us_key ?? 0) is .Some(n) {
+            press.digit = Option.Some(n)
+        } else if digit_of(bare) is .Some(n) {
+            press.digit = Option.Some(n)
+        } else if digit_of(code) is .Some(n) {
+            // The number pad types digits but has its own key codes.
+            press.digit = Option.Some(n)
+        } else if bare == code {
+            if us_shifted_digit(code) is .Some(n) {
+                press.digit = Option.Some(n)
+                press.shift = true
+            }
+        }
+        return Option.Some(press)
+    }
+    Option.None
+}
+
+/// Turn a key press into an action. `editing` is true while a number is typed.
+fn action_for(p: Press, editing: bool) -> Option<Action> {
+    if p.chord { return Option.None }
+    if p.digit is .Some(n) {
+        if p.repeat && !editing { return Option.None }
+        return digit_action(n, editing, p.shift)
+    }
+    let sign: i8 = if p.shift { -1 } else { 1 }
+    let stride: i64 = if p.shift { 5 } else { 1 }
+    if p.key == terminal.KEY_UP { return Option.Some(Action.MoveCursor(-1)) }
+    if p.key == terminal.KEY_DOWN { return Option.Some(Action.MoveCursor(1)) }
+    if p.key == terminal.KEY_LEFT { return Option.Some(Action.ChangeModels(-stride)) }
+    if p.key == terminal.KEY_RIGHT { return Option.Some(Action.ChangeModels(stride)) }
+    if p.key == terminal.KEY_BACKSPACE { return Option.Some(Action.Backspace) }
+    // Holding a key down must not roll or toggle repeatedly.
+    if p.repeat { return Option.None }
+    if p.key == terminal.KEY_ENTER { return Option.Some(if editing { Action.FinishEdit } else { Action.Roll }) }
+    if p.key == terminal.KEY_ESCAPE { return Option.Some(Action.FinishEdit) }
+    match p.key {
+        'a' => Option.Some(Action.OpenSearch),
+        '/' => Option.Some(Action.OpenSearch),
+        ' ' => Option.Some(Action.ToggleWeapon),
+        'm' => Option.Some(Action.Edit(Field.Models)),
+        'l' => Option.Some(Action.Edit(Field.Health)),
+        'h' => Option.Some(Action.Modify(Modifier.Hit, sign)),
+        'w' => Option.Some(Action.Modify(Modifier.Wound, sign)),
+        'r' => Option.Some(Action.Modify(Modifier.Rend, sign)),
+        'd' => Option.Some(Action.Modify(Modifier.Damage, sign)),
+        't' => Option.Some(Action.Modify(Modifier.Attacks, sign)),
+        's' => Option.Some(Action.Modify(Modifier.Save, sign)),
+        'c' => Option.Some(Action.ToggleChampion),
+        'g' => Option.Some(Action.ToggleAllOutAttack),
+        'f' => Option.Some(Action.ToggleBuffs),
+        'e' => Option.Some(Action.ToggleIgnoreRend),
+        'o' => Option.Some(Action.ToggleOpponentSaves),
+        'x' => Option.Some(Action.CycleCrit),
+        'b' => Option.Some(Action.NextRecentTarget),
+        'v' => Option.Some(Action.ToggleChart),
+        _ => Option.None,
+    }
+}
+
+priv fn digit_action(n: u8, editing: bool, shift: bool) -> Option<Action> {
+    let target = n >= 2 && n <= 7
+    if shift { return if target { Option.Some(Action.Ward(n)) } else { Option.None } }
+    if editing { return Option.Some(Action.Digit(n)) }
+    if target { return Option.Some(Action.Save(n)) }
+    if n == 0 { Option.Some(Action.ResetModifiers) } else { Option.None }
+}

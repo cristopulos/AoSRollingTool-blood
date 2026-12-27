@@ -1,0 +1,179 @@
+/// Setup, search and history behaviour, mirrored from the Rust version's state tests.
+namespace aosroller
+
+priv fn guard(name: str, weapons: u64) -> Unit {
+    let list: Vec<Weapon> = []
+    for _ in 0..weapons {
+        list.push(Weapon { name: "W", attack: "2", to_hit: 3, to_wound: 3, rend: 0, damage: "1" })
+    }
+    Unit { id: name.clone(), name: name.clone(), faction: "Faction", save: 4, weapons: list }
+}
+
+priv fn fresh() -> State {
+    State.new(move [guard("Old Guard", 2), guard("Guard", 1), guard("Terrain", 0)], 11)
+}
+
+priv fn names(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in s.matches() { out.push(s.units[i].name.clone()) }
+    out
+}
+
+priv fn find(mut s: State, query: str) -> Vec<str> {
+    s.search = Option.Some(Search { query: query.clone() })
+    names(s)
+}
+
+priv fn editing(s: State) -> bool {
+    s.edit is .Some(_)
+}
+
+test "search ranks name prefixes first and skips unarmed units" {
+    let s = fresh()
+    assert find(mut s, "gua") == ["Guard", "Old Guard"]
+    assert find(mut s, "faction old") == ["Old Guard"]
+    assert find(mut s, "  gua\t old ") == ["Old Guard"]
+    assert find(mut s, "terrain").is_empty()
+}
+
+test "a repeat choice restores the model count" {
+    let s = fresh()
+    s.choose(0)
+    s.apply(Action.Digit(1))
+    s.apply(Action.Digit(0))
+    s.apply(Action.FinishEdit)
+    assert s.weapons[0] == WeaponChoice { used: true, models: 10, buffed: true, champion: false }
+    assert !s.weapons[1].used
+    s.choose(1)
+    assert s.weapons.len() == 1
+    s.apply(Action.OpenSearch)
+    assert names(s) == ["Old Guard", "Guard"]
+    s.choose(0)
+    assert s.weapons[0].models == 10
+    assert !editing(s)
+}
+
+test "companions start without buffs and can be switched" {
+    let s = fresh()
+    s.units[0].weapons[1].companion = true
+    s.choose(0)
+    s.apply(Action.MoveCursor(1))
+    s.apply(Action.ToggleWeapon)
+    let .Some(setup) = s.setup() else { assert false; return }
+    assert !setup.weapons[0].0.companion && setup.weapons[1].0.companion
+    s.apply(Action.ToggleBuffs)
+    let .Some(setup) = s.setup() else { assert false; return }
+    assert !setup.weapons[1].0.companion
+    s.apply(Action.ResetModifiers)
+    let .Some(setup) = s.setup() else { assert false; return }
+    assert setup.weapons[1].0.companion
+}
+
+test "rolling needs a weapon and history is capped" {
+    let s = fresh()
+    s.apply(Action.Roll)
+    s.choose(0)
+    s.apply(Action.ToggleWeapon)
+    s.apply(Action.Roll)
+    assert s.rolls.is_empty()
+    s.apply(Action.ToggleWeapon)
+    for _ in 0..25 { s.apply(Action.Roll) }
+    assert s.rolls.len() == MAX_ROLLS
+}
+
+test "recent targets switch back and forth" {
+    let s = fresh()
+    s.choose(0)
+    s.apply(Action.Save(3))
+    s.apply(Action.Roll)
+    s.apply(Action.Save(5))
+    s.apply(Action.Ward(6))
+    s.apply(Action.Roll)
+    s.apply(Action.NextRecentTarget)
+    assert s.target.save == 3 && s.target.ward == 7
+    s.apply(Action.NextRecentTarget)
+    assert s.target.save == 5 && s.target.ward == 6
+}
+
+test "modifiers stop at their limits" {
+    let s = fresh()
+    for _ in 0..5 {
+        s.apply(Action.Modify(Modifier.Hit, 1))
+        s.apply(Action.Modify(Modifier.Rend, 1))
+        s.apply(Action.Modify(Modifier.Save, 1))
+        s.apply(Action.Modify(Modifier.Wound, -1))
+    }
+    assert s.modifiers == Modifiers { hit: 1, rend: 3, save: 1, wound: -1 }
+    for _ in 0..4 {
+        s.apply(Action.Modify(Modifier.Save, -1))
+        s.apply(Action.Modify(Modifier.Hit, -1))
+    }
+    assert s.modifiers.save == -3 && s.modifiers.hit == -2
+}
+
+test "clearing health turns it off" {
+    let s = fresh()
+    s.apply(Action.Edit(Field.Health))
+    s.apply(Action.Digit(2))
+    assert s.health == 2
+    s.apply(Action.Backspace)
+    assert s.health == 0
+}
+
+test "typed models are capped and survive clearing" {
+    let s = fresh()
+    s.choose(0)
+    for _ in 0..4 { s.apply(Action.Digit(9)) }
+    assert s.weapons[0].models == MAX_MODELS
+    for _ in 0..4 { s.apply(Action.Backspace) }
+    assert s.weapons[0].models == 9
+}
+
+test "other actions close the edit" {
+    let s = fresh()
+    s.choose(0)
+    s.apply(Action.Digit(5))
+    assert editing(s)
+    s.toggle_weapon(1)
+    assert !editing(s)
+    s.apply(Action.Digit(3))
+    assert s.weapons[0].models == 5
+    s.apply(Action.Edit(Field.Models))
+    s.change_models(0, 1)
+    assert !editing(s) && s.weapons[0].models == 6
+    s.change_models(0, -50)
+    assert s.weapons[0].models == 1
+}
+
+test "champion is chosen per weapon and never by default" {
+    let s = fresh()
+    s.choose(0)
+    assert !s.champion_active(0)
+    s.apply(Action.ToggleChampion)
+    s.apply(Action.MoveCursor(1))
+    s.apply(Action.ToggleWeapon)
+    s.apply(Action.ToggleChampion)
+    let .Some(setup) = s.setup() else { assert false; return }
+    assert setup.champion_weapons == [true, true]
+}
+
+test "a mixed unit's companion weapon gets no champion" {
+    let s = fresh()
+    s.units[0].weapons[1].companion = true
+    s.choose(0)
+    s.toggle_champion(1)
+    assert !s.champion_allowed(1) && !s.champion_active(1)
+    s.units[0].weapons[0].companion = true
+    s.toggle_champion(1)
+    assert s.champion_active(1)
+}
+
+test "reset clears modifiers, crit and all-out attack" {
+    let s = fresh()
+    s.choose(0)
+    s.apply(Action.ToggleAllOutAttack)
+    s.apply(Action.CycleCrit)
+    s.apply(Action.Modify(Modifier.Hit, 1))
+    s.apply(Action.ResetModifiers)
+    assert !s.all_out_attack && s.crit_override is .None && s.modifiers == Modifiers {}
+}

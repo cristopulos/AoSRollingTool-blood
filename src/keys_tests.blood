@@ -1,0 +1,49 @@
+namespace aosroller
+
+priv fn act(bytes: str, editing: bool) -> Option<Action> {
+    let app = tui.TestApp.new<u8>(10, 2)
+    for ev in app.feed_bytes(bytes) {
+        let .Some(p) = press_of(ev) else { return Option.None }
+        return action_for(p, editing)
+    }
+    Option.None
+}
+
+test "digits set save, ward or the number being typed" {
+    assert act("4", false) == Option.Some(Action.Save(4))
+    assert act("4", true) == Option.Some(Action.Digit(4))
+    assert act("0", false) == Option.Some(Action.ResetModifiers)
+    assert act("9", false) is .None
+    // Shift+4 without and with the Kitty protocol.
+    for bytes in ["$", "\x1b[52;2u", "\x1b[52:36;2;36u"] {
+        assert act(bytes, false) == Option.Some(Action.Ward(4))
+        assert act(bytes, true) == Option.Some(Action.Ward(4))
+    }
+    assert act("*", true) is .None
+    // Number pad 5.
+    assert act("\x1b[57404;1;53u", false) == Option.Some(Action.Save(5))
+}
+
+test "enter finishes typing before it rolls" {
+    assert act("\r", true) == Option.Some(Action.FinishEdit)
+    assert act("\r", false) == Option.Some(Action.Roll)
+}
+
+test "holding enter rolls once but arrows repeat" {
+    assert act("\x1b[13;1:2u", false) is .None
+    assert act("\x1b[1;2:2C", false) == Option.Some(Action.ChangeModels(5))
+    assert act("\x1b[13;1:3u", false) is .None
+}
+
+test "shift reverses modifiers and ctrl is ignored" {
+    assert act("h", false) == Option.Some(Action.Modify(Modifier.Hit, 1))
+    assert act("H", false) == Option.Some(Action.Modify(Modifier.Hit, -1))
+    assert act("\x1b[104:72;2;72u", false) == Option.Some(Action.Modify(Modifier.Hit, -1))
+    assert act("\x1b[99;5u", false) is .None
+}
+
+test "every documented letter has an action" {
+    for key in ["a", "/", " ", "m", "l", "h", "w", "r", "d", "t", "s", "c", "g", "f", "e", "o", "x", "b", "v"] {
+        assert act(key, false) is .Some(_)
+    }
+}

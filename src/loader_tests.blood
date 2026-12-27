@@ -1,0 +1,31 @@
+namespace aosroller
+
+const SAMPLE: str = r#"{"units":[{"id":"a","name":"A","faction":"F","save":4,"ward":null,"weapons":[{"name":"W","attack":"2","to_hit":3,"to_wound":3,"rend":0,"damage":"D3","crit_hit":null}]}]}"#
+
+test "parsing rejects bad json and bad dice" {
+    assert parse_units(SAMPLE) is .Ok(_)
+    assert parse_units("{") is .Err(_)
+    let .Err(e) = parse_units(SAMPLE.replace("D3", "D8")) else { assert false; return }
+    assert e == "has invalid dice 'D8' (A, W)"
+}
+
+test "a missing file falls through to the next place" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let none = load_units()
+        assert none.units.is_empty() && none.problem.is_empty()
+        std.sys.Fs.make_dir_all("resources")?
+        std.sys.write_text("resources/units.json", SAMPLE)?
+        assert load_units().units.len() == 1
+        std.sys.write_text("resources/units.json", "nope")?
+        let broken = load_units()
+        assert broken.units.is_empty()
+        assert broken.problem == "resources/units.json is not a valid unit file."
+    }
+}
+
+test "shipped units pass validation" {
+    provide { std.sys.Host } {
+        let .Ok(units) = parse_units(std.sys.Fs.read_text("resources/units.json")?) else { assert false; return }
+        assert units.len() > 1000
+    }
+}

@@ -1,0 +1,769 @@
+/// The screen: attacker and defender on top, the roll bar, then the result.
+/// Everything is laid out as lines of coloured text, so scrolling and wrapping are exact.
+namespace aosroller
+
+const ACCENT: u32 = 0xe6af41
+const ON_ACCENT: u32 = 0x1c1405
+const INK: u32 = 0xeceff3
+const DIM: u32 = 0xa5acb6
+const GROUND: u32 = 0x14161a
+const PANEL: u32 = 0x1f2228
+const BUTTON: u32 = 0x343942
+const GOOD: u32 = 0x265c3e
+const MISS: u32 = 0x2c3037
+const WORST: u32 = 0xf0554b
+const BEST: u32 = 0x55d773
+const BAR: u32 = 0x6496ff
+const LOW_MARK: u32 = 0xffa000
+const HIGH_MARK: u32 = 0x50dcdc
+
+/// Simulated attacks per odds update. Bigger setups get fewer runs, so typing stays fluid.
+const MAX_RUNS: u64 = 10000
+const MIN_RUNS: u64 = 1000
+const ATTACK_BUDGET: u64 = 1000000
+/// Above this, equal dice are drawn once with a count.
+const MAX_SINGLE_DICE: u64 = 24
+/// Below this width the defender goes under the attacker.
+const WIDE: u64 = 100
+/// From this width the chart stays beside the dice.
+const SPLIT: u64 = 130
+
+/// Rows an airy setup must leave for the result: the number and five lines of dice.
+const MIN_RESULT: u64 = 12
+
+/// How much air the layout has. The roomiest one that fits is used.
+const TIGHT: u64 = 0
+/// Blank lines between groups.
+const LOOSE: u64 = 1
+/// Buttons and dice two rows tall as well.
+const TALL: u64 = 2
+/// A double-size result number as well.
+const HUGE: u64 = 3
+
+/// Some text in one style.
+struct Seg {
+    text: str,
+    ink: u32 = INK,
+    /// 0 keeps the line's background.
+    ground: u32 = 0,
+    bold: bool = false,
+}
+
+struct Line {
+    segs: Vec<Seg> = [],
+    ground: u32 = GROUND,
+}
+
+struct Known {
+    setup: AttackSetup,
+    odds: Odds,
+}
+
+pub struct Ui {
+    pub state: State,
+    /// Finished odds and the setup they belong to.
+    known: Option<Known> = Option.None,
+    /// Separate from the dice, so looking at odds never changes a roll.
+    odds_rng: std.rand.Rng,
+    /// First result line shown.
+    scroll: u64 = 0,
+    problem: str = "",
+}
+
+pub fn Ui.new(move units: Vec<Unit>, move problem: str, seed: u64) -> Ui {
+    Ui {
+        state: State.new(move units, seed),
+        odds_rng: std.rand.seeded(std.rand.splitmix_mix(seed ^ 0x9e3779b97f4a7c15)),
+        problem,
+    }
+}
+
+// ---- Input ----
+
+pub fn Ui.on_event(mut u: Ui, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    if ev is terminal.Event.Paste { span } {
+        let from = span.off.to_u64()
+        let text = std.text.from_utf8_slice(bytes[from..from + span.len.to_u64()]) catch { std.Malformed { .. } => { return .None } }
+        u.type_query(terminal.sanitize(text).replace("\r", " ").replace("\n", " "))
+        return .Redraw
+    }
+    let .Some(p) = press_of(ev) else { return .None }
+    if p.chord {
+        return if p.key == 'c' && ev is terminal.Event.Key { mods, .. } && (mods & terminal.MOD_CTRL) != 0 { .Quit } else { .None }
+    }
+    if u.state.search is .Some(_) {
+        u.search_key(p, ev)
+        return .Redraw
+    }
+    if p.key == terminal.KEY_PAGE_UP {
+        u.scroll = std.u64.saturating_sub(u.scroll, 5)
+        return .Redraw
+    }
+    if p.key == terminal.KEY_PAGE_DOWN {
+        u.scroll += 5
+        return .Redraw
+    }
+    let .Some(action) = action_for(p, u.state.edit is .Some(_)) else { return .None }
+    u.state.apply(action)
+    if action == Action.Roll || action == Action.ToggleChart { u.scroll = 0 }
+    .Redraw
+}
+
+priv fn Ui.type_query(mut u: Ui, text: str) {
+    if u.state.search is .Some(s) {
+        u.state.search = Option.Some(Search { query: "${s.query}$text", cursor: 0 })
+    }
+}
+
+priv fn Ui.search_key(mut u: Ui, p: Press, ev: terminal.Event) {
+    let .Some(s) = u.state.search else { return }
+    if p.key == terminal.KEY_UP {
+        u.state.search = Option.Some(Search { query: s.query.clone(), cursor: std.u64.saturating_sub(s.cursor, 1) })
+    } else if p.key == terminal.KEY_DOWN {
+        let last = std.u64.saturating_sub(u.state.matches().len(), 1)
+        u.state.search = Option.Some(Search { query: s.query.clone(), cursor: std.num.min(s.cursor + 1, last) })
+    } else if p.key == terminal.KEY_BACKSPACE {
+        let q = s.query.clone()
+        let keep = if q.is_empty() { 0 } else { q.floor_char_boundary(q.len() - 1) }
+        u.state.search = Option.Some(Search { query: q[0..keep].clone(), cursor: 0 })
+    } else if p.key == terminal.KEY_ESCAPE {
+        u.state.search = Option.None
+    } else if p.key == terminal.KEY_ENTER {
+        // A held Enter must not skip past the model count.
+        if !p.repeat {
+            if u.state.matches().get_cloned(s.cursor) is .Some(unit) { u.state.choose(unit) }
+        }
+    } else if ev is terminal.Event.Key { code, .. } {
+        // Keys that type nothing have codes in the private use area.
+        if code >= 32 && code != 127 && !(code >= 0xe000 && code <= 0xf8ff) { u.type_query(std.text.from_scalar(code)) }
+    }
+}
+
+// ---- Odds ----
+
+/// Roughly how many attacks one roll of this setup makes.
+priv fn attack_count(setup: AttackSetup) -> u64 {
+    let total: u64 = 0
+    for i in 0..setup.weapons.len() {
+        let (w, models) = setup.weapons[i]
+        let each: u64 = 1
+        if parse_dice_spec_static(apply_modifier(w.attack, setup.modifiers_for(w).attacks)) is .Some(d) {
+            each = if d.fixed { d.value.to_u64() } else { d.count.to_u64() * d.sides.to_u64() }
+        }
+        total += models * each
+    }
+    total
+}
+
+fn runs_for(setup: AttackSetup) -> u64 {
+    std.num.clamp(ATTACK_BUDGET / (attack_count(setup) + 1), MIN_RUNS, MAX_RUNS)
+}
+
+/// Keep the odds in step with the setup.
+fn Ui.sync_odds(mut u: Ui) needs { std.tasks.Tasks } {
+    let .Some(setup) = u.state.setup() else { return }
+    if u.known is .Some(k) { if k.setup == setup { return } }
+    let odds = setup.odds(mut u.odds_rng, runs_for(setup))
+    u.known = Option.Some(Known { setup, odds })
+}
+
+// ---- Lines ----
+
+priv fn width_of(s: str) -> u64 {
+    ui.tokens.str_width_with(s, .Unicode)
+}
+
+priv fn seg(text: str, ink: u32) -> Seg {
+    Seg { text: text.clone(), ink }
+}
+
+priv fn strong(text: str, ink: u32) -> Seg {
+    Seg { text: text.clone(), ink, bold: true }
+}
+
+priv fn line(text: str, ink: u32) -> Line {
+    Line { segs: [seg(text, ink)] }
+}
+
+priv fn blank() -> Line {
+    Line {}
+}
+
+priv fn Line.width(l: Line) -> u64 {
+    let w: u64 = 0
+    for s in l.segs { w += width_of(s.text) }
+    w
+}
+
+/// A button that stays lit while `on`, labelled with its shortcut.
+priv fn toggle(on: bool, label: str, key: str) -> Seg {
+    let text = if key.is_empty() { " $label " } else { " $label [$key] " }
+    if on { Seg { text, ink: ON_ACCENT, ground: ACCENT, bold: true } } else { Seg { text, ground: BUTTON } }
+}
+
+/// Place `segs` with `gap` spaces between them, starting a new line when one is full.
+priv fn flow(segs: Vec<Seg>, gap: u64, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let current = Line {}
+    let used: u64 = 0
+    for s in segs {
+        let w = width_of(s.text)
+        if used > 0 && used + gap + w > width {
+            out.push(std.mem.replace(mut current, Line {}))
+            used = 0
+        }
+        if used > 0 && gap > 0 {
+            current.segs.push(seg(spaces(gap), INK))
+            used += gap
+        }
+        current.segs.push(s.clone())
+        used += w
+    }
+    if !current.segs.is_empty() { out.push(current) }
+    out
+}
+
+/// Lines with the air of `air` between and around them.
+priv fn aired(lines: Vec<Line>, air: u64) -> Vec<Line> {
+    if air == TIGHT { return lines.clone() }
+    let out: Vec<Line> = []
+    for l in lines {
+        if air >= TALL { out.push(edge(l, "▄")) }
+        out.push(l.clone())
+        out.push(if air >= TALL { edge(l, "▀") } else { blank() })
+    }
+    out
+}
+
+/// Half a row in the colors of the buttons and dice in `l`, which makes them taller.
+priv fn edge(l: Line, half: str) -> Line {
+    let out = Line { ground: l.ground }
+    for s in l.segs {
+        let text = ""
+        for _ in 0..width_of(s.text) { text.push(if s.ground == 0 { " " } else { half }) }
+        out.segs.push(Seg { text, ink: if s.ground == 0 { INK } else { s.ground } })
+    }
+    out
+}
+
+/// A row above or below `l` that continues its background.
+priv fn padding_of(l: Line) -> Line {
+    let out = Line { ground: l.ground }
+    for s in l.segs { out.segs.push(Seg { text: spaces(width_of(s.text)), ground: s.ground }) }
+    out
+}
+
+priv fn spaces(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push(" ") }
+    s
+}
+
+priv fn append(mut to: Vec<Line>, move from: Vec<Line>) {
+    for l in from { to.push(l.clone()) }
+}
+
+// ---- Attacker and defender ----
+
+/// The value, or what has been typed so far with a text cursor.
+priv fn number(value: u64, edit: Option<Edit>, field: Field) -> Seg {
+    if edit is .Some(e) {
+        if e.field == field {
+            return strong(if e.text.is_empty() { "$value?" } else { "${e.text}_" }, ACCENT)
+        }
+    }
+    strong("$value", INK)
+}
+
+priv fn weapon_lines(s: State, at: u64, weapon: Weapon) -> Vec<Line> {
+    let choice = s.weapons[at]
+    let selected = s.cursor == at
+    let ground = if selected { PANEL } else { GROUND }
+    let name = Line { ground }
+    name.segs.push(strong(if selected { "▌" } else { " " }, ACCENT))
+    name.segs.push(strong(if choice.used { "[x] " } else { "[ ] " }, if choice.used { ACCENT } else { DIM }))
+    name.segs.push(if selected { number(choice.models, s.edit, .Models) } else { strong("${choice.models}", if choice.used { INK } else { DIM }) })
+    name.segs.push(seg(" × ", DIM))
+    name.segs.push(strong(weapon.name, if choice.used { INK } else { DIM }))
+    if s.champion_active(at) { name.segs.push(seg("  +1 champion", ACCENT)) }
+    if !choice.buffed { name.segs.push(seg("  no buffs", ACCENT)) }
+    [name, Line { segs: [strong(if selected { "▌" } else { " " }, ACCENT), seg("    ${profile(weapon)}", DIM)], ground }]
+}
+
+/// The attacker side. `room` is how many lines it may use when tight.
+fn attacker_lines(s: State, width: u64, room: u64, air: u64) -> Vec<Line> {
+    let .Some(unit) = s.attacker_unit() else { return [Line { segs: [strong("Choose attacker [A]", ACCENT)] }] }
+    let out: Vec<Line> = [Line { segs: [strong(unit.name, ACCENT), seg("  ${unit.faction}  [A]", DIM)] }]
+    if air > TIGHT { out.push(blank()) }
+    let m = s.modifiers
+    let controls: Vec<Seg> = []
+    let models = toggle(false, "Models", "M")
+    if s.edit is .Some(e) { models = toggle(e.field == Field.Models, "Models", "M") }
+    controls.push(models)
+    controls.push(toggle(m.hit != 0, modifier_text("Hit", .Hit, m.hit, s.all_out_attack), "H"))
+    controls.push(toggle(m.wound != 0, modifier_text("Wound", .Wound, m.wound, false), "W"))
+    controls.push(toggle(m.rend != 0, modifier_text("Rend", .Rend, m.rend, false), "R"))
+    controls.push(toggle(m.damage != 0, modifier_text("Damage", .Damage, m.damage, false), "D"))
+    controls.push(toggle(m.attacks != 0, modifier_text("Attacks", .Attacks, m.attacks, false), "T"))
+    controls.push(toggle(m.save != 0, modifier_text("Save", .Save, m.save, false), "S"))
+    controls.push(if s.crit_override is .Some(c) { toggle(true, "Crit: ${crit_name(c)}", "X") } else { toggle(false, "Crit", "X") })
+    let buffed = s.cursor < s.weapons.len() && s.weapons[s.cursor].buffed
+    controls.push(toggle(!buffed, "No buffs", "F"))
+    controls.push(toggle(s.champion_active(s.cursor), "Champion +1", "C"))
+    controls.push(toggle(s.all_out_attack, "All-out Attack", "G"))
+    controls.push(toggle(false, "Reset", "0"))
+    let buttons = aired(flow(controls, if air == TIGHT { 1 } else { 2 }, width), air)
+
+    // Show the weapons that fit, keeping the selected one in view.
+    let count = unit.weapons.len()
+    let fit = if air > TIGHT { std.num.max(count, 1) } else { std.num.clamp(std.u64.saturating_sub(room, buttons.len() + 2) / 2, 1, std.num.max(count, 1)) }
+    let first = if s.cursor >= fit { s.cursor + 1 - fit } else { 0 }
+    for i in first..std.num.min(first + fit, count) {
+        append(mut out, weapon_lines(s, i, unit.weapons[i]))
+        if air > TIGHT { out.push(blank()) }
+    }
+    if air > TIGHT { append(mut out, buttons); return out }
+    if fit < count { out.push(line(" weapons ${first + 1}–${first + fit} of $count  [Up/Down]", DIM)) } else { out.push(blank()) }
+    append(mut out, move buttons)
+    out
+}
+
+fn defender_lines(s: State, width: u64, air: u64) -> Vec<Line> {
+    let out: Vec<Line> = [Line { segs: [strong("Defender", ACCENT)] }]
+    if air > TIGHT { out.push(blank()) }
+    let gap: u64 = if air == TIGHT { 1 } else { 2 }
+    let save: Vec<Seg> = [seg("Save", INK)]
+    let ward: Vec<Seg> = [seg("Ward", INK)]
+    for i in 2..8 {
+        let v = i.to_u8()
+        save.push(toggle(s.target.save == v, target_number(v), ""))
+        ward.push(toggle(s.target.ward == v, target_number(v), ""))
+    }
+    save.push(seg("[2–7]", DIM))
+    ward.push(seg("[Shift+2–7]", DIM))
+    append(mut out, aired(flow(save, 1, width), air))
+    append(mut out, aired(flow(ward, 1, width), air))
+    let health = if s.health == 0 { "Health off" } else { "Health ${s.health}" }
+    let typing = false
+    if s.edit is .Some(e) {
+        if e.field == Field.Health {
+            health = "Health ${e.text}_"
+            typing = true
+        }
+    }
+    append(mut out, aired(flow([
+        toggle(s.target.ignores_rend, "Ignores rend", "E"),
+        toggle(s.opponent_saves, "Opponent rolls saves", "O"),
+        toggle(typing, health, "L"),
+    ], gap, width), air))
+    if !s.recent_targets.is_empty() {
+        let recent: Vec<Seg> = [seg("Recent [B]", DIM)]
+        for t in s.recent_targets { recent.push(toggle(t == s.target, target_name(t), "")) }
+        append(mut out, aired(flow(recent, 1, width), air))
+    } else if air > TIGHT {
+        // Holds the place, so the first roll does not move the layout.
+        append(mut out, aired([line("Recent [B] after a roll", DIM)], LOOSE))
+        if air >= TALL { out.push(blank()) }
+    }
+    out
+}
+
+fn bar_line(u: Ui, width: u64) -> Line {
+    let s = u.state
+    let ready = s.setup() is .Some(_)
+    let l = Line { ground: PANEL }
+    l.segs.push(if ready { Seg { text: "  ROLL [Enter]  ", ink: ON_ACCENT, ground: ACCENT, bold: true } } else { Seg { text: "  ROLL [Enter]  ", ink: DIM, ground: BUTTON } })
+    if s.attacker is .None {
+        l.segs.push(seg("  Choose an attacker [A]", DIM))
+    } else if !ready {
+        l.segs.push(seg("  Tick a weapon [Space]", DIM))
+    } else if u.known is .Some(k) {
+        l.segs.push(strong("  ${decimal(k.odds.mean, 1)}", INK))
+        l.segs.push(seg(if s.opponent_saves { " wounds to save on average" } else { " damage on average" }, INK))
+        l.segs.push(seg("  usually ${k.odds.p25}–${k.odds.p75}", DIM))
+    }
+    if width >= SPLIT {
+        // The chart is always on screen, so its button makes way for the earlier rolls.
+        let earlier = seg("${earlier_line(s.rolls)}  ", DIM)
+        let used = l.width() + width_of(earlier.text)
+        if used < width {
+            l.segs.push(seg(spaces(width - used), INK))
+            l.segs.push(earlier)
+        }
+        return l
+    }
+    let chart = toggle(s.show_chart, "Chart", "V")
+    let used = l.width() + width_of(chart.text)
+    if used < width {
+        l.segs.push(seg(spaces(width - used), INK))
+        l.segs.push(chart)
+    }
+    l
+}
+
+// ---- Result ----
+
+priv fn mix(from: u32, to: u32, t: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let a = ((from >> shift) & 255).to_f64()
+        let b = ((to >> shift) & 255).to_f64()
+        out = out | ((a + (b - a) * t).round().to_u32() << shift)
+    }
+    out
+}
+
+/// Red for an unlucky roll through amber to green for a lucky one.
+fn luck_color(percentile: f64) -> u32 {
+    let t = std.num.clamp(percentile / 50.0, 0.0, 2.0)
+    if t < 1.0 { mix(WORST, ACCENT, t) } else { mix(ACCENT, BEST, t - 1.0) }
+}
+
+/// Three rows of block characters, large enough to read across a table.
+fn big_number(n: u64) -> Vec<str> {
+    let rows: Vec<str> = ["", "", ""]
+    let text = "$n"
+    for c in text.chars() {
+        let glyph: [str; 3] = match c {
+            '0' => ["█▀█", "█ █", "▀▀▀"],
+            '1' => ["▀█ ", " █ ", "▀▀▀"],
+            '2' => ["▀▀█", "█▀▀", "▀▀▀"],
+            '3' => ["▀▀█", " ▀█", "▀▀▀"],
+            '4' => ["█ █", "▀▀█", "  ▀"],
+            '5' => ["█▀▀", "▀▀█", "▀▀▀"],
+            '6' => ["█▀▀", "█▀█", "▀▀▀"],
+            '7' => ["▀▀█", "  █", "  ▀"],
+            '8' => ["█▀█", "█▀█", "▀▀▀"],
+            _ => ["█▀█", "▀▀█", "▀▀▀"],
+        }
+        for i in 0..3 { rows[i].push("${glyph[i]} ") }
+    }
+    rows
+}
+
+/// The same number at twice the size.
+priv fn huge_number(n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in big_number(n) {
+        let upper = ""
+        let lower = ""
+        for c in row.chars() {
+            upper.push(if c == '█' || c == '▀' { "██" } else { "  " })
+            lower.push(if c == '█' || c == '▄' { "██" } else { "  " })
+        }
+        out.push(upper)
+        out.push(lower)
+    }
+    // The digits end in upper halves, so the last row is empty.
+    out.slice(0, 5)
+}
+
+priv fn headline(s: State, rolled: Rolled, odds: Option<Odds>, stale: bool, air: u64) -> Vec<Line> {
+    let color = if stale { DIM } else { ACCENT }
+    let notes: Vec<Line> = []
+    if rolled.setup.opponent_saves {
+        for text in opponent_save_lines(rolled.setup, rolled.results) { notes.push(Line { segs: [strong(text, INK)] }) }
+    } else {
+        notes.push(Line { segs: [strong(damage_line(rolled.total, s.health), INK)] })
+        notes.push(line(summary(rolled.results), DIM))
+    }
+    if stale {
+        notes.push(line("Settings changed since this roll", ACCENT))
+    } else if odds is .Some(o) {
+        let luck = o.percentile(rolled.total)
+        color = luck_color(luck)
+        notes.push(Line { segs: [
+            strong("${ordinal(luck)} percentile", color),
+            seg("  ${decimal(o.chance_of_at_least(rolled.total), 0)}% chance to do this well or better", DIM),
+        ] })
+    }
+    let big = big_number(rolled.total)
+    if air >= HUGE {
+        big = huge_number(rolled.total)
+        // Spread the notes over the height of the number.
+        let spread: Vec<Line> = []
+        for n in notes {
+            spread.push(n.clone())
+            if notes.len() <= 3 { spread.push(blank()) }
+        }
+        notes = spread
+    }
+    let pad = spaces(width_of(big[0]) + 2)
+    let out: Vec<Line> = []
+    for i in 0..std.num.max(big.len(), notes.len()) {
+        let l = Line { segs: [if i < big.len() { strong(" ${big[i]} ", color) } else { seg(pad, INK) }] }
+        if i < notes.len() { for x in notes[i].segs { l.segs.push(x.clone()) } }
+        out.push(l)
+    }
+    out.push(blank())
+    out
+}
+
+priv fn die(roll: DiceRoll, lit: bool, crit: bool, air: u64) -> Seg {
+    let text = if air >= TALL { "  ${roll.value}  " } else { " ${roll.value} " }
+    if !lit { return Seg { text, ink: DIM, ground: MISS } }
+    if crit { Seg { text, ink: ON_ACCENT, ground: ACCENT, bold: true } } else { Seg { text, ground: GOOD, bold: true } }
+}
+
+/// One line of dice per step. Lit dice are the ones that count for the attacker.
+priv fn dice_lines(setup: AttackSetup, weapon: Weapon, result: CombatResult, width: u64, air: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let has_crit = setup.crit_effect(weapon) is .Some(_)
+    for step in explain(setup, weapon, result) {
+        let phase = result.phases[step.at]
+        let is_ward = phase.phase == Phase.Ward
+        // Fixed damage is not a dice roll.
+        let is_rolled = phase.phase != Phase.Damage || phase.variance_step is .Some(_)
+        let segs: Vec<Seg> = [strong("${step.label}${spaces(std.u64.saturating_sub(9, step.label.len()))}", INK)]
+        if phase.phase == Phase.Hit && phase.variance_step is .Some(v) {
+            for i in 0..v.results.len() {
+                let open = if i == 0 { "(" } else { "+ " }
+                let close = if i + 1 == v.results.len() { " attacks)" } else { "" }
+                segs.push(seg("$open${v.results[i]}$close", DIM))
+            }
+        }
+        if is_rolled && phase.rolls.len() <= MAX_SINGLE_DICE {
+            for r in phase.rolls { segs.push(die(r, r.success != is_ward, r.is_crit && has_crit, air)) }
+        } else if is_rolled {
+            let highest: u8 = 0
+            for r in phase.rolls { if r.value > highest { highest = r.value } }
+            let value = highest
+            while value > 0 {
+                let same: u64 = 0
+                let sample: Option<DiceRoll> = Option.None
+                for r in phase.rolls {
+                    if r.value == value {
+                        same += 1
+                        sample = Option.Some(r)
+                    }
+                }
+                if sample is .Some(r) {
+                    let d = die(r, r.success != is_ward, r.is_crit && has_crit, air)
+                    segs.push(d)
+                    segs.push(seg("×$same ", INK))
+                }
+                value -= 1
+            }
+        }
+        segs.push(seg(step.outcome, INK))
+        if !step.crits.is_empty() { segs.push(seg(" ${step.crits}", ACCENT)) }
+        append(mut out, aired(flow(segs, 1, width), air))
+    }
+    out
+}
+
+/// One row per outcome, or per range of outcomes when there are more than `room`.
+/// `rolled` is marked if it belongs to these odds.
+fn chart_lines(odds: Odds, rolled: Option<u64>, width: u64, room: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if odds.histogram.is_empty() { return out }
+    let low = odds.histogram[0].value
+    let high = odds.histogram[odds.histogram.len() - 1].value
+    let span = high - low + 1
+    let step = (span + std.num.max(room, 1) - 1) / std.num.max(room, 1)
+    let shares: Vec<f64> = Vec.filled((span + step - 1) / step, 0.0)
+    for b in odds.histogram { shares[(b.value - low) / step] += b.percentage }
+    let top = 0.0
+    for x in shares { if x > top { top = x } }
+    let actual = rolled ?? 0
+    let color = luck_color(odds.percentile(actual))
+    // The last range has the widest label, and may end above the highest outcome.
+    let end = low + shares.len() * step - 1
+    let label_width = width_of(if step == 1 { "$end" } else { "$end–$end" })
+    let space = std.num.max(std.u64.saturating_sub(width, label_width + 40), 8)
+    for i in 0..shares.len() {
+        let from = low + i * step
+        let to = from + step - 1
+        let label = if step == 1 { "$from" } else { "$from–$to" }
+        let is_actual = rolled is .Some(_) && actual >= from && actual <= to
+        let bar = ""
+        // Eighths of a cell keep small shares visible.
+        let eighths = (shares[i] / top * space.to_f64() * 8.0).round().to_u64()
+        for _ in 0..eighths / 8 { bar.push("█") }
+        let part = eighths % 8
+        if part > 0 { bar.push(["▏", "▎", "▍", "▌", "▋", "▊", "▉"][part - 1]) }
+        let l = Line { segs: [
+            seg("${spaces(label_width - width_of(label) + 1)}$label ", if is_actual { color } else { INK }),
+            seg(bar, if is_actual { color } else { BAR }),
+            seg(" ${decimal(shares[i], 1)}%", DIM),
+        ] }
+        if is_actual { l.segs.push(strong("  ◀ your roll", color)) }
+        if odds.p25 >= from && odds.p25 <= to { l.segs.push(seg("  25th", LOW_MARK)) }
+        if odds.p75 >= from && odds.p75 <= to { l.segs.push(seg("  75th", HIGH_MARK)) }
+        out.push(l)
+    }
+    out
+}
+
+/// The latest roll: its number, then the dice, or the chart if `chart`.
+fn result_lines(u: Ui, width: u64, room: u64, air: u64, chart: bool) -> Vec<Line> {
+    let s = u.state
+    if s.rolls.is_empty() { return [line("The result appears here.", DIM)] }
+    let rolled = s.rolls[s.rolls.len() - 1]
+    let stale = if s.setup() is .Some(now) { now != rolled.setup } else { true }
+    let odds: Option<Odds> = Option.None
+    if u.known is .Some(k) { if k.setup == rolled.setup { odds = Option.Some(k.odds.clone()) } }
+    let out = headline(s, rolled, odds, stale, air)
+    if chart {
+        if odds is .Some(o) {
+            append(mut out, chart_lines(o, Option.Some(rolled.total), width, std.u64.saturating_sub(room, out.len())))
+        } else {
+            out.push(line(" Roll again to see the chart for these settings.", DIM))
+        }
+        return out
+    }
+    for i in 0..rolled.results.len() {
+        let weapon = rolled.setup.weapons[i].0
+        if rolled.results.len() > 1 {
+            out.push(Line { segs: [strong("${weapon.name}${if weapon.companion { "  (no buffs)" } else { "" }}", ACCENT)] })
+            if air == LOOSE { out.push(blank()) }
+        }
+        append(mut out, dice_lines(rolled.setup, weapon, rolled.results[i], width, air))
+    }
+    out
+}
+
+/// The chart beside the dice: the odds of the current settings, before and after a roll.
+fn side_chart(u: Ui, width: u64, room: u64) -> Vec<Line> {
+    let .Some(k) = u.known else { return [] }
+    if u.state.setup() is .None { return [] }
+    let rolled: Option<u64> = Option.None
+    if !u.state.rolls.is_empty() {
+        let last = u.state.rolls[u.state.rolls.len() - 1]
+        if last.setup == k.setup { rolled = Option.Some(last.total) }
+    }
+    let title = if k.setup.opponent_saves { "Chance of each number of wounds" } else { "Chance of each damage" }
+    let out: Vec<Line> = [Line { segs: [strong(title, ACCENT)] }, blank()]
+    append(mut out, chart_lines(k.odds, rolled, width, std.u64.saturating_sub(room, 2)))
+    out
+}
+
+// ---- Drawing ----
+
+priv fn paint(mut v: tui.View<u8>, l: Line, width: u64) {
+    let ground = tui.Color.hex(l.ground)
+    v.rich(tui.TextOptions { width: .Fixed(width.to_u16()), height: .Fixed(1), background: ground }) { mut v =>
+        for s in l.segs {
+            let back = if s.ground == 0 { ground } else { tui.Color.hex(s.ground) }
+            v.span(s.text, tui.Style { foreground: tui.Color.hex(s.ink), background: back, bold: s.bold })
+        }
+        if l.segs.is_empty() { v.span(" ") }
+    }
+}
+
+priv fn paint_all(mut v: tui.View<u8>, lines: Vec<Line>, from: u64, count: u64, width: u64) {
+    for i in from..std.num.min(from + count, lines.len()) { paint(mut v, lines[i], width) }
+}
+
+pub fn Ui.draw(mut u: Ui, mut v: tui.View<u8>) needs { std.tasks.Tasks } {
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    if cols < 4 || rows < 2 { return }
+    u.sync_odds()
+    let margin: u64 = if cols >= WIDE { 2 } else { 1 }
+    let width = cols - 2 * margin
+    let wide = width >= WIDE
+    let split = width >= SPLIT
+    let left = if wide { width * 11 / 20 } else { width }
+    let right = if wide { width - left - 3 } else { width }
+
+    // Tight, the setup may take two thirds of the screen. An airier one must fit in half
+    // and leave the bar (3 rows and 2 around it) and a result.
+    let room = std.num.max(rows * 2 / 3, 2) - 1
+    let defender = defender_lines(u.state, right, TIGHT)
+    let attacker = attacker_lines(u.state, left, if wide { room } else { std.u64.saturating_sub(room, defender.len()) }, TIGHT)
+    let air = TALL
+    while air > TIGHT {
+        let d = defender_lines(u.state, right, air)
+        let a = attacker_lines(u.state, left, room, air)
+        let height = if wide { std.num.max(a.len(), d.len()) } else { a.len() + d.len() }
+        if height <= rows / 2 && rows >= height + MIN_RESULT + 5 {
+            defender = d
+            attacker = a
+            break
+        }
+        air -= 1
+    }
+    let top = std.num.min(room, if wide { std.num.max(attacker.len(), defender.len()) } else { attacker.len() + defender.len() })
+    let warning: u64 = if u.problem.is_empty() { 0 } else { 1 }
+    let bar_height: u64 = if air > TIGHT { 3 } else { 1 }
+    let below = std.u64.saturating_sub(rows, top + warning + bar_height + 2)
+
+    let chart = u.state.show_chart && !split
+    let result_width = if split { left } else { width }
+    let result = result_lines(u, result_width, below, TIGHT, chart)
+    let earlier = if split || chart { "" } else { earlier_line(u.state.rolls) }
+    let footer: u64 = if earlier.is_empty() { 0 } else { 2 }
+    let result_air = HUGE
+    while result_air > TIGHT {
+        let r = result_lines(u, result_width, below, result_air, chart)
+        // A chart fills whatever room there is, so a larger number must not squeeze it.
+        if r.len() + footer <= below && !(chart && below < 20) {
+            result = r
+            break
+        }
+        result_air -= 1
+    }
+    if footer > 0 {
+        result.push(blank())
+        result.push(line(earlier, DIM))
+    }
+    let side: Vec<Line> = if split { side_chart(u, right, below) } else { [] }
+    u.scroll = std.num.min(u.scroll, std.u64.saturating_sub(result.len(), below))
+    let hint = if result.len() > below { line("[PgUp/PgDn] scroll  ${u.scroll + 1}–${std.num.min(u.scroll + below, result.len())} of ${result.len()}", DIM) } else { blank() }
+    let bar = bar_line(u, width)
+
+    let page = tui.Box { width: .Fill, height: .Fill, background: tui.Color.hex(GROUND), padding: .xy(margin.to_u8(), 0) }
+    v.col(page) { mut v =>
+        if warning > 0 { paint(mut v, line(u.problem, WORST), width) }
+        if wide {
+            columns(mut v, attacker, defender, 0, top, left, right)
+        } else {
+            paint_all(mut v, attacker, 0, top, width)
+            paint_all(mut v, defender, 0, std.u64.saturating_sub(top, attacker.len()), width)
+        }
+        paint(mut v, blank(), width)
+        if bar_height == 3 { paint(mut v, padding_of(bar), width) }
+        paint(mut v, bar, width)
+        if bar_height == 3 { paint(mut v, padding_of(bar), width) }
+        paint(mut v, hint, width)
+        if split { columns(mut v, result, side, u.scroll, below, left, right) } else { paint_all(mut v, result, u.scroll, below, width) }
+    }
+    if u.state.search is .Some(s) { draw_search(u.state, s, mut v, cols, rows) }
+}
+
+/// Two columns of `height` rows. Only the left one scrolls.
+priv fn columns(mut v: tui.View<u8>, a: Vec<Line>, b: Vec<Line>, from: u64, height: u64, left: u64, right: u64) {
+    v.row(tui.Box { gap: 3, height: .Fixed(height.to_u16()) }) { mut v =>
+        v.col(tui.Box { width: .Fixed(left.to_u16()) }) { mut v => paint_all(mut v, a, from, height, left) }
+        v.col(tui.Box { width: .Fixed(right.to_u16()) }) { mut v => paint_all(mut v, b, 0, height, right) }
+    }
+}
+
+priv fn draw_search(state: State, s: Search, mut v: tui.View<u8>, cols: u64, rows: u64) {
+    let width = std.num.min(cols, 96) - 4
+    let found = state.matches()
+    let room = std.u64.saturating_sub(rows, 6)
+    let first = if s.cursor >= room { s.cursor + 1 - room } else { 0 }
+    let box = tui.Overlay {
+        width: .Fixed((width + 4).to_u16()), background: tui.Color.hex(PANEL),
+        border: .Rounded, border_color: tui.Color.hex(ACCENT), padding: .xy(1, 0), anchor: .TopCenter,
+    }
+    v.overlay("search", box) { mut v =>
+        let query = Line { ground: PANEL }
+        query.segs.push(strong("> ${s.query}", INK))
+        query.segs.push(strong("█", ACCENT))
+        if s.query.is_empty() { query.segs.push(seg(" Attacker or faction", DIM)) }
+        paint(mut v, query, width)
+        paint(mut v, Line { segs: [seg("Up/Down to move, Enter to choose, Esc to close", DIM)], ground: PANEL }, width)
+        if found.is_empty() { paint(mut v, Line { segs: [seg("No units match", INK)], ground: PANEL }, width) }
+        for row in first..std.num.min(first + room, found.len()) {
+            let unit = state.units[found[row]]
+            let on = row == s.cursor
+            let ink = if on { ON_ACCENT } else { INK }
+            let l = Line { segs: [Seg { text: unit.name.clone(), ink, bold: on }, seg("  ${unit.faction}", if on { ON_ACCENT } else { DIM })], ground: if on { ACCENT } else { PANEL } }
+            if state.is_recent(found[row]) { l.segs.push(seg("  recent", if on { ON_ACCENT } else { ACCENT })) }
+            paint(mut v, l, width)
+        }
+    }
+}

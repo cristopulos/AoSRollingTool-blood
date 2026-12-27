@@ -1,0 +1,383 @@
+/// Combat rules, mirrored from the Rust version's engine and attack tests.
+namespace aosroller
+
+fn calculate_save_target(defender_save: u8, weapon_rend: i8, rend_modifier: i8, defender_ethereal: bool) -> u8 {
+    calculate_save_target_with(defender_save, weapon_rend, rend_modifier, defender_ethereal, 0i8)
+}
+
+fn resolve_combat(
+    mut rng: std.rand.Rng,
+    defender: Unit,
+    weapon: Weapon,
+    num_models: u64,
+    has_champion: bool,
+    include_ward: bool,
+    stop_after_wound: bool,
+    defender_ethereal: bool,
+    hit_modifier: i8,
+    wound_modifier: i8,
+    rend_modifier: i8,
+    damage_modifier: i8,
+    attack_modifier: i8,
+    crit_effect_override: Option<CritEffect>,
+    given_hits: Option<Vec<u8>>,
+    given_wounds: Option<Vec<u8>>,
+) -> CombatResult {
+    resolve_combat_with(mut rng, defender, weapon, num_models, has_champion, include_ward, stop_after_wound, defender_ethereal, hit_modifier, wound_modifier, rend_modifier, damage_modifier, attack_modifier, 0i8, crit_effect_override, given_hits, given_wounds)
+}
+
+priv fn wpn(attack: str, rend: i8, damage: str) -> Weapon {
+    Weapon { name: "W", attack: attack.clone(), to_hit: 3, to_wound: 3, rend, damage: damage.clone() }
+}
+
+priv fn crit_wpn(crit: CritEffect) -> Weapon {
+    let w = wpn("5", 0, "1")
+    w.crit_hit = Option.Some(crit)
+    w
+}
+
+priv fn army(save: u8, ward: Option<u8>) -> Unit {
+    Unit { id: "", name: "U", faction: "", save, ward, weapons: [] }
+}
+
+priv fn one(w: Weapon, models: u64) -> AttackSetup {
+    let weapons: Vec<(Weapon, u64)> = [(w.clone(), models)]
+    AttackSetup {
+        attacker: "A", weapons, champion_weapons: [], all_weapons_companion: false,
+        target: Target { save: 5 }, modifiers: Modifiers {}, crit_override: Option.None,
+        all_out_attack: false, opponent_saves: false,
+    }
+}
+
+priv fn mean_of(s: AttackSetup) -> f64 {
+    let rng = std.rand.seeded(7)
+    let total: u64 = 0
+    for t in s.sample(rng.next(), 20000) { total += t }
+    total.to_f64() / 20000.0
+}
+
+priv fn near(got: f64, want: f64, slack: f64) -> bool {
+    let near = got > want - slack && got < want + slack
+    if !near { let _ = dbg(got) }
+    near
+}
+
+priv fn hits(w: Weapon, target: u8, over: Option<CritEffect>, dice: [u8]) -> HitResult {
+    let rng = std.rand.seeded(1)
+    resolve_hits_given(w, target, w.damage, over, mut rng, dice)
+}
+
+/// One attack sequence with supplied hit and wound dice.
+priv fn fight(w: Weapon, d: Unit, stop: bool, m: Modifiers, over: Option<CritEffect>, hit: Option<Vec<u8>>, wound: Option<Vec<u8>>) -> CombatResult {
+    let rng = std.rand.seeded(3)
+    resolve_combat_with(mut rng, d, w, 1, false, true, stop, false, m.hit, m.wound, m.rend, m.damage, m.attacks, m.save, over, hit, wound)
+}
+
+priv fn attacks_of(s: AttackSetup) -> Vec<u64> {
+    let rng = std.rand.seeded(5)
+    let out: Vec<u64> = []
+    for r in s.roll(mut rng) { out.push(r.phases[0].rolls.len()) }
+    out
+}
+
+test "extra hits above the attack count do not trap" {
+    let w = crit_wpn(CritEffect.ExtraHit)
+    w.attack = "1"
+    let r = fight(w, army(4, Option.None), false, Modifiers {}, Option.None, Option.Some([6]), Option.None)
+    assert r.phases[0].successes == 2
+    assert r.phases[0].failures == 0
+    assert r.phases[0].crit_extra_count == 1
+    assert r.phases[1].rolls.len() == 2
+}
+
+test "save target follows rend, ethereal and the 2+ floor" {
+    assert calculate_save_target(4, 0, 0, false) == 4
+    assert calculate_save_target(4, -1, 0, false) == 5
+    assert calculate_save_target(4, -3, 0, false) == 7
+    assert calculate_save_target(4, 0, -2, false) == 4
+    assert calculate_save_target(4, -3, 2, true) == 4
+    assert calculate_save_target(1, 0, 0, false) == 2
+    assert calculate_save_target(7, 0, 0, false) == 7
+    assert calculate_save_target_with(4, 0, 0, false, 2) == 3
+    assert calculate_save_target_with(2, 0, 0, false, 1) == 2
+    assert calculate_save_target_with(4, 0, 0, false, -2) == 6
+    assert calculate_save_target_with(4, -2, 0, true, 1) == 3
+}
+
+test "saves above six fail without dice" {
+    let r = resolve_save_given(7, 5, [])
+    assert r.unsaved == 5 && r.auto_fails && r.rolls.is_empty()
+    let r = resolve_save_given(4, 3, [3, 4, 5])
+    assert r.unsaved == 1 && !r.auto_fails
+    assert resolve_save_given(1, 1, [1]).unsaved == 1
+}
+
+test "ward saves damage points" {
+    let r = resolve_ward_given(3, 4, [1, 4, 6])
+    assert r.final_damage == 1 && r.wounds_saved == 2
+    assert resolve_ward_given(1, 1, [1]).final_damage == 1
+}
+
+test "each crit effect resolves a six" {
+    let dice: [u8; 5] = [4, 3, 2, 5, 6]
+    let plain = hits(wpn("5", 0, "1"), 3, Option.None, dice)
+    assert plain.hits == 4 && plain.auto_wounds == 0 && plain.extra_hits == 0 && plain.mortal_wounds == 0
+    let auto = hits(crit_wpn(CritEffect.AutoWound), 3, Option.None, dice)
+    assert auto.hits == 3 && auto.auto_wounds == 1
+    assert auto.rolls[4].is_crit && !auto.rolls[3].is_crit
+    let extra = hits(crit_wpn(CritEffect.ExtraHit), 3, Option.None, dice)
+    assert extra.hits == 4 && extra.extra_hits == 1
+    let mortal = hits(crit_wpn(CritEffect.MortalWounds), 3, Option.None, [6, 6, 6, 4, 5])
+    assert mortal.hits == 2 && mortal.mortal_wounds == 3
+}
+
+test "a crit override replaces the weapon's crit" {
+    let r = hits(crit_wpn(CritEffect.ExtraHit), 3, Option.Some(CritEffect.AutoWound), [6, 4])
+    assert r.hits == 1 && r.auto_wounds == 1 && r.extra_hits == 0
+}
+
+test "a six that misses triggers only mortal crits" {
+    let mortal = hits(crit_wpn(CritEffect.MortalWounds), 7, Option.None, [6, 5])
+    assert mortal.hits == 0 && mortal.mortal_wounds == 1
+    assert mortal.rolls[0].is_crit && !mortal.rolls[0].success
+    for crit in [CritEffect.AutoWound, CritEffect.ExtraHit] {
+        let r = hits(crit_wpn(crit), 7, Option.None, [6])
+        assert r.hits + r.auto_wounds + r.extra_hits == 0
+        assert !r.rolls[0].is_crit
+    }
+}
+
+test "a one always misses" {
+    assert hits(wpn("1", 0, "1"), 1, Option.None, [1]).hits == 0
+    assert resolve_wounds_given(1, [1, 2]).successes == 1
+    assert resolve_wounds_given(7, [6, 6]).successes == 0
+}
+
+test "phases run hit, wound, save, damage and then ward" {
+    let w = wpn("1", 0, "1")
+    let no_ward = fight(w, army(7, Option.None), false, Modifiers {}, Option.None, Option.Some([4]), Option.Some([4]))
+    assert no_ward.phases.len() == 4
+    assert no_ward.final_damage == 1
+    let warded = fight(w, army(7, Option.Some(5)), false, Modifiers {}, Option.None, Option.Some([4]), Option.Some([4]))
+    assert warded.phases.len() == 5
+    assert warded.phases[4].phase == Phase.Ward
+}
+
+test "mortal crits skip the save but not the ward" {
+    let w = crit_wpn(CritEffect.MortalWounds)
+    w.attack = "1"
+    let r = fight(w, army(2, Option.Some(5)), false, Modifiers {}, Option.None, Option.Some([6]), Option.None)
+    assert r.mortal_wounds == 1
+    assert r.phases[1].rolls.is_empty() && r.phases[2].rolls.is_empty()
+    assert r.phases[3].total_output == 1 && r.phases[3].crit_extra_count == 1
+    assert r.phases[4].rolls.len() == 1
+}
+
+test "normal and mortal damage add up" {
+    let w = crit_wpn(CritEffect.MortalWounds)
+    w.damage = "3"
+    let r = fight(w, army(7, Option.None), false, Modifiers { damage: 1 }, Option.None, Option.Some([6, 4, 1, 1, 1]), Option.Some([5]))
+    assert r.mortal_wounds == 4
+    assert r.final_damage == 8
+}
+
+test "auto-wounds join the wound total" {
+    let r = fight(crit_wpn(CritEffect.AutoWound), army(7, Option.None), false, Modifiers {}, Option.None, Option.Some([6, 6, 4, 1, 1]), Option.Some([5]))
+    assert r.phases[1].rolls.len() == 1
+    assert r.phases[1].crit_extra_count == 2
+    assert r.phases[1].total_output == 3
+}
+
+test "opponent saves stop after the wound phase" {
+    let w = crit_wpn(CritEffect.MortalWounds)
+    let r = fight(w, army(4, Option.Some(5)), true, Modifiers {}, Option.None, Option.Some([6, 4, 4, 1, 1]), Option.Some([5, 1]))
+    assert r.stopped_after_wound && r.final_damage == 0
+    assert r.total_hits == 2 && r.total_wounds == 1 && r.mortal_wounds == 1
+    assert r.phases.len() == 5
+    assert !r.phases[1].skipped && r.phases[2].skipped && r.phases[3].skipped && r.phases[4].skipped
+}
+
+test "modifiers move the targets and a champion adds one attack" {
+    let s = one(wpn("3", -1, "1"), 5)
+    s.modifiers = Modifiers { hit: 1, wound: -1, rend: 1 }
+    s.champion_weapons = [true]
+    let w = s.weapons[0].0
+    assert s.hit_target(w) == 2 && s.wound_target(w) == 4 && s.save_target(w) == 7
+    assert attacks_of(s)[0] == 16
+}
+
+test "odds use every run and repeat for the same seed" {
+    provide { std.tasks.PoolTasks } {
+        let s = one(wpn("2", 0, "D3"), 10)
+        let a = std.rand.seeded(9)
+        let b = std.rand.seeded(9)
+        let first = s.odds(mut a, 1001)
+        let count: u64 = 0
+        for bin in first.histogram { count += bin.count }
+        assert count == 1001
+        assert first.mean == s.odds(mut b, 1001).mean
+    }
+}
+
+test "mortal on hit skips wound and save, and ignores damage modifiers" {
+    let w = wpn("3", 0, "2")
+    w.mortal_on_hit = true
+    let r = fight(w, army(2, Option.None), false, Modifiers { damage: 2 }, Option.None, Option.Some([4, 6, 1]), Option.None)
+    assert r.final_damage == 4 && r.mortal_wounds == 4
+    assert r.phases[1].skipped && r.phases[2].skipped
+}
+
+test "weapons combine and the champion attacks once" {
+    let s = one(wpn("2", -1, "1"), 8)
+    s.weapons.push((wpn("2", -1, "2"), 2))
+    s.champion_weapons = [true, false]
+    assert attacks_of(s) == [17, 4]
+    s.champion_weapons = [true, true]
+    assert attacks_of(s) == [17, 5]
+    s.champion_weapons = []
+    assert attacks_of(s) == [16, 4]
+}
+
+test "companions take penalties but no bonuses" {
+    let c = wpn("2", -1, "1")
+    c.companion = true
+    let s = one(c, 5)
+    s.weapons.push((wpn("2", -1, "1"), 5))
+    s.champion_weapons = [false, true]
+    s.crit_override = Option.Some(CritEffect.ExtraHit)
+    s.modifiers = Modifiers { hit: 1, wound: 1, rend: 1, damage: 2, attacks: 1 }
+    let first = s.weapons[0].0.clone()
+    let second = s.weapons[1].0.clone()
+    assert s.hit_target(first) == 3 && s.wound_target(first) == 3 && s.save_target(first) == 6
+    assert s.crit_effect(first) is .None
+    assert s.hit_target(second) == 2 && s.wound_target(second) == 2 && s.save_target(second) == 7
+    assert s.crit_effect(second) == Option.Some(CritEffect.ExtraHit)
+    assert attacks_of(s) == [10, 16]
+    s.modifiers = Modifiers { hit: -1, attacks: -1 }
+    assert s.hit_target(first) == 4
+    assert attacks_of(s)[0] == 5
+}
+
+test "a companion champion needs an all-companion unit" {
+    let c = wpn("2", 0, "1")
+    c.companion = true
+    let s = one(c, 10)
+    s.champion_weapons = [true]
+    assert attacks_of(s) == [20]
+    s.all_weapons_companion = true
+    assert attacks_of(s) == [21]
+}
+
+test "all-out attack shares the hit cap and reaches companions" {
+    let c = wpn("2", 0, "1")
+    c.companion = true
+    c.to_hit = 4
+    let s = one(c, 1)
+    s.all_out_attack = true
+    assert s.hit_target(c) == 3
+    s.modifiers.hit = 1
+    c.companion = false
+    assert s.hit_target(c) == 3
+    s.modifiers.hit = -2
+    assert s.hit_modifier_for(c) == -1
+}
+
+test "targets above six are impossible" {
+    let w = wpn("2", 0, "1")
+    w.to_hit = 6
+    w.to_wound = 6
+    let s = one(w, 1)
+    s.modifiers = Modifiers { hit: -1, wound: -1 }
+    assert s.hit_target(w) == 7 && s.wound_target(w) == 7
+}
+
+test "opponent-saves total counts wounds and mortal-on-hit damage" {
+    let cannon = wpn("1", 0, "1")
+    cannon.mortal_on_hit = true
+    let sword = wpn("1", 0, "1")
+    let d = army(4, Option.None)
+    let s = one(sword, 1)
+    s.weapons.push((cannon.clone(), 1))
+    s.opponent_saves = true
+    let results: Vec<CombatResult> = []
+    results.push(fight(sword, d, true, Modifiers {}, Option.None, Option.Some([3]), Option.Some([3])))
+    results.push(fight(cannon, d, true, Modifiers {}, Option.None, Option.Some([4]), Option.None))
+    assert s.total(results) == 2
+}
+
+test "average damage matches the exact expectation" {
+    assert near(mean_of(one(wpn("2", -1, "1"), 10)), 7.407, 0.15)
+    let s = one(wpn("2", -1, "1"), 10)
+    s.target.ward = 4
+    assert near(mean_of(s), 3.704, 0.15)
+    for rend in [-1i8, -2i8] {
+        let s = one(wpn("4", 0, "1"), 10)
+        s.target.save = 4
+        s.modifiers.rend = rend
+        assert near(mean_of(s), 8.89, 0.15)
+    }
+    let s = one(wpn("4", 0, "1"), 10)
+    s.target.save = 7
+    assert near(mean_of(s), 17.78, 0.2)
+}
+
+test "average of random damage and attacks" {
+    let s = one(wpn("3", -1, "D3-1"), 5)
+    s.target.save = 4
+    assert near(mean_of(s), 5.93, 0.2)
+    s.weapons[0].0.crit_hit = Option.Some(CritEffect.MortalWounds)
+    assert near(mean_of(s), 7.78, 0.2)
+    let s = one(wpn("D6-1", -1, "1"), 5)
+    s.target.save = 4
+    assert near(mean_of(s), 3.95, 0.2)
+}
+
+test "average of mortal damage" {
+    let cannon = wpn("2D6", 0, "1")
+    cannon.mortal_on_hit = true
+    cannon.to_hit = 4
+    let s = one(cannon, 1)
+    s.modifiers.damage = 1
+    assert near(mean_of(s), 3.5, 0.15)
+    s.target.ward = 5
+    assert near(mean_of(s), 2.33, 0.15)
+    let w = crit_wpn(CritEffect.MortalWounds)
+    w.attack = "60"
+    w.to_hit = 6
+    let s = one(w, 1)
+    s.target.save = 4
+    s.modifiers.hit = -1
+    assert near(mean_of(s), 10.0, 0.3)
+}
+
+test "extreme targets do not trap" {
+    let w = wpn("1", 0, "1")
+    for target in [127u8, 128, 255] {
+        w.to_hit = target
+        w.to_wound = target
+        let s = one(w, 1)
+        for by in [-1i8, 1] {
+            s.modifiers = Modifiers { hit: by, wound: by }
+            assert s.hit_target(w) >= 126 && s.wound_target(w) >= 126
+            assert s.sample(1, 5).len() == 5
+        }
+    }
+}
+
+test "percentile ranks worst, typical and best" {
+    provide { std.tasks.PoolTasks } {
+        let odds = Odds { mean: 1.0, p25: 0, p75: 2, histogram: [
+            HistogramBin { value: 0, count: 1, percentage: 25.0 },
+            HistogramBin { value: 1, count: 2, percentage: 50.0 },
+            HistogramBin { value: 2, count: 1, percentage: 25.0 },
+        ] }
+        assert odds.percentile(0) == 12.5
+        assert odds.percentile(1) == 50.0
+        assert odds.percentile(2) == 87.5
+        assert odds.percentile(3) == 100.0
+        let rng = std.rand.seeded(2)
+        let odds = one(wpn("2", 0, "1"), 5).odds(mut rng, 2000)
+        assert near(odds.chance_of_at_least(0), 100.0, 0.000001)
+        assert odds.chance_of_at_least(1000) == 0.0
+    }
+}

@@ -1,0 +1,686 @@
+/// Combat resolution: hit, wound, save, damage and ward phases, plus attack odds.
+namespace aosroller
+
+@derive(Copy, Eq, std.Show)
+pub struct Modifiers {
+    pub hit: i8 = 0,
+    pub wound: i8 = 0,
+    pub rend: i8 = 0,
+    pub damage: i8 = 0,
+    pub attacks: i8 = 0,
+    pub save: i8 = 0,
+}
+
+@derive(std.Eq)
+pub struct AttackSetup {
+    pub attacker: str,
+    pub weapons: Vec<(Weapon, u64)>,
+    pub champion_weapons: Vec<bool>,
+    pub all_weapons_companion: bool,
+    pub target: Target,
+    pub modifiers: Modifiers,
+    pub crit_override: Option<CritEffect>,
+    pub all_out_attack: bool,
+    pub opponent_saves: bool,
+}
+
+pub struct HitResult {
+    pub hits: u64,
+    pub auto_wounds: u64,
+    pub extra_hits: u64,
+    pub mortal_wounds: u64,
+    pub rolls: Vec<DiceRoll>,
+}
+
+pub struct WoundResult {
+    pub successes: u64,
+    pub rolls: Vec<DiceRoll>,
+}
+
+pub struct SaveResult {
+    pub unsaved: u64,
+    pub rolls: Vec<DiceRoll>,
+    pub auto_fails: bool,
+}
+
+@derive(Copy, std.Show)
+pub struct HistogramBin {
+    pub value: u64,
+    pub count: u64,
+    pub percentage: f64,
+}
+
+pub struct Odds {
+    pub mean: f64,
+    pub p25: u64,
+    pub p75: u64,
+    pub histogram: Vec<HistogramBin>,
+}
+
+pub fn signed_str(value: i8) -> str {
+    let s = ""
+    if value > 0i8 {
+        s.push("+")
+    }
+    std.text.push_i64(mut s, value.to_i64())
+    s
+}
+
+/// Calculate the save target including a defender's Save modifier.
+pub fn calculate_save_target_with(defender_save: u8, weapon_rend: i8, rend_modifier: i8, defender_ethereal: bool, save_modifier: i8) -> u8 {
+    if defender_save > 6u8 { return defender_save }
+    let save: i16 = if save_modifier > 0i8 { std.num.min<i16>(save_modifier.to_i16(), 1i16) } else { save_modifier.to_i16() }
+    if defender_ethereal {
+        let raw = defender_save.to_i16() - save
+        let floored: i16 = if raw < 2i16 { 2i16 } else { raw }
+        return floored.to_u8()
+    }
+    let rend_raw = -(weapon_rend.to_i16()) + rend_modifier.to_i16()
+    let rend: i16 = if rend_raw < 0i16 { 0i16 } else { rend_raw }
+    let target = defender_save.to_i16() + rend - save
+    let floored: i16 = if target < 2i16 { 2i16 } else { target }
+    if floored > 255i16 { 255u8 } else { floored.to_u8() }
+}
+
+pub fn roll_dice_batch(mut rng: std.rand.Rng, count: u64, sides: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(count)
+    for _ in 0..count {
+        let v: u8 = if sides == 3u8 { rng.below(3u64).to_u8() + 1u8 } else { rng.below(6u64).to_u8() + 1u8 }
+        out.push(v)
+    }
+    out
+}
+
+/// A hit or wound target after its modifier, never better than 2+.
+priv fn moved_target(target: u8, modifier: i8) -> u8 {
+    std.num.clamp(target.to_i16() - modifier.to_i16(), 2i16, 255i16).to_u8()
+}
+
+/// The parsed expression. The loader rejects bad ones, so 1 is only a safeguard.
+priv fn spec_of(text: str) -> DiceSpec {
+    parse_dice_spec_static(text) ?? DiceSpec { fixed: true, value: 1, count: 0, sides: 0, has_modifier: false, modifier: 0 }
+}
+
+/// `a - b`, or 0 when `b` is larger: a crit can give more hits than attacks.
+priv fn less(a: u64, b: u64) -> u64 {
+    if b > a { 0u64 } else { a - b }
+}
+
+/// The dice a test supplies, or `count` fresh D6.
+priv fn given_or_rolled(given: Option<Vec<u8>>, mut rng: std.rand.Rng, count: u64) -> Vec<u8> {
+    if given is .Some(dice) { return dice.clone() }
+    roll_dice_batch(mut rng, count, 6u8)
+}
+
+pub fn resolve_hits_given(weapon: Weapon, effective_to_hit: u8, effective_damage: str, crit_effect_override: Option<CritEffect>, mut rng: std.rand.Rng, rolls: [u8]) -> HitResult {
+    let target: u8 = if effective_to_hit < 2u8 { 2u8 } else { effective_to_hit }
+    let damage = spec_of(effective_damage)
+    let hits = 0u64
+    let auto_wounds = 0u64
+    let extra_hits = 0u64
+    let mortal_wounds = 0u64
+    let dice_rolls = Vec.with_capacity<DiceRoll>(rolls.len())
+    let effective_crit: Option<CritEffect> = if crit_effect_override is .Some(c) { Option.Some(c) } else { weapon.crit_hit }
+    for roll in rolls {
+        let is_six = roll == 6u8
+        let is_hit = roll >= target
+        let failed_mortal_crit = is_six && !is_hit && (effective_crit is .Some(CritEffect.MortalWounds))
+        let dice = DiceRoll { value: roll, success: false, is_crit: (is_six && is_hit) || failed_mortal_crit }
+        if is_six && is_hit {
+            match effective_crit {
+                .Some(CritEffect.AutoWound) => {
+                    dice.success = true
+                    auto_wounds += 1u64
+                },
+                .Some(CritEffect.ExtraHit) => {
+                    dice.success = true
+                    hits += 1u64
+                    extra_hits += 1u64
+                },
+                .Some(CritEffect.MortalWounds) => {
+                    dice.success = true
+                    let mw = roll_spec(mut rng, damage)
+                    mortal_wounds += mw.to_u64()
+                },
+                _ => {
+                    dice.success = true
+                    hits += 1u64
+                },
+            }
+        } else if is_hit {
+            dice.success = true
+            hits += 1u64
+        } else if failed_mortal_crit {
+            let mw = roll_spec(mut rng, damage)
+            mortal_wounds += mw.to_u64()
+        }
+        dice_rolls.push(dice)
+    }
+    HitResult { hits, auto_wounds, extra_hits, mortal_wounds, rolls: dice_rolls }
+}
+
+pub fn resolve_wounds_given(effective_to_wound: u8, rolls: [u8]) -> WoundResult {
+    let target: u8 = if effective_to_wound < 2u8 { 2u8 } else { effective_to_wound }
+    let successes = 0u64
+    let dice_rolls = Vec.with_capacity<DiceRoll>(rolls.len())
+    for roll in rolls {
+        let success = roll >= target
+        if success { successes += 1u64 }
+        dice_rolls.push(DiceRoll { value: roll, success, is_crit: false })
+    }
+    WoundResult { successes, rolls: dice_rolls }
+}
+
+pub fn resolve_save_given(save_target: u8, wounds: u64, rolls: [u8]) -> SaveResult {
+    if save_target > 6u8 {
+        return SaveResult { unsaved: wounds, rolls: Vec.new<DiceRoll>(), auto_fails: true }
+    }
+    let target: u8 = if save_target < 2u8 { 2u8 } else { save_target }
+    let unsaved = 0u64
+    let dice_rolls = Vec.with_capacity<DiceRoll>(rolls.len())
+    for roll in rolls {
+        let saved = roll >= target
+        if !saved { unsaved += 1u64 }
+        dice_rolls.push(DiceRoll { value: roll, success: !saved, is_crit: false })
+    }
+    SaveResult { unsaved, rolls: dice_rolls, auto_fails: false }
+}
+
+pub fn resolve_save(mut rng: std.rand.Rng, save_target: u8, wounds: u64) -> SaveResult {
+    if save_target > 6u8 {
+        return SaveResult { unsaved: wounds, rolls: Vec.new<DiceRoll>(), auto_fails: true }
+    }
+    let rolls = roll_dice_batch(mut rng, wounds, 6u8)
+    resolve_save_given(save_target, wounds, rolls.view_of())
+}
+
+pub fn resolve_ward_given(damage: u64, ward_target: u8, rolls: [u8]) -> WardResult {
+    let target: u8 = if ward_target < 2u8 { 2u8 } else { ward_target }
+    let saved = 0u64
+    let dice_rolls = Vec.with_capacity<DiceRoll>(rolls.len())
+    for roll in rolls {
+        let success = roll >= target
+        if success { saved += 1u64 }
+        dice_rolls.push(DiceRoll { value: roll, success, is_crit: false })
+    }
+    WardResult { final_damage: damage - saved, wounds_saved: saved, rolls: dice_rolls }
+}
+
+pub fn resolve_ward(mut rng: std.rand.Rng, damage: u64, ward_target: u8) -> WardResult {
+    let rolls = roll_dice_batch(mut rng, damage, 6u8)
+    resolve_ward_given(damage, ward_target, rolls.view_of())
+}
+
+fn make_skipped(phase: Phase) -> PhaseResult {
+    PhaseResult { phase, rolls: Vec.new<DiceRoll>(), successes: 0, failures: 0, total_output: 0, auto_fails: false, skipped: true, crit_extra_count: 0 }
+}
+
+
+struct AttackCalc {
+    attacks: u64,
+    variance: Option<VarianceStep>,
+}
+
+priv fn compute_attacks(mut rng: std.rand.Rng, num_models: u64, has_champion: bool, attack: str) -> AttackCalc {
+    let spec = spec_of(attack)
+    let champion: u64 = if has_champion { 1 } else { 0 }
+    if spec.fixed { return AttackCalc { attacks: num_models * spec.value.to_u64() + champion, variance: Option.None } }
+    let results = Vec.with_capacity<u8>(num_models)
+    let total = 0u64
+    for _ in 0..num_models {
+        let v = roll_spec(mut rng, spec)
+        results.push(v)
+        total += v.to_u64()
+    }
+    AttackCalc { attacks: total + champion, variance: Option.Some(VarianceStep { results, total }) }
+}
+
+/// Damage for `count` wounds: the dice shown, the variance if it is random, and the total.
+priv fn roll_damage(mut rng: std.rand.Rng, damage: str, count: u64) -> (Vec<DiceRoll>, Option<VarianceStep>, u64) {
+    let spec = spec_of(damage)
+    let rolls = Vec.with_capacity<DiceRoll>(count)
+    let results = Vec.new<u8>()
+    let total = 0u64
+    for _ in 0..count {
+        let value = roll_spec(mut rng, spec)
+        rolls.push(DiceRoll { value, success: true, is_crit: false })
+        if !spec.fixed { results.push(value) }
+        total += value.to_u64()
+    }
+    let variance: Option<VarianceStep> = if spec.fixed || count == 0 { Option.None } else { Option.Some(VarianceStep { results, total }) }
+    (rolls, variance, total)
+}
+
+priv fn resolve_mortal_on_hit(
+    mut rng: std.rand.Rng,
+    defender: Unit,
+    weapon: Weapon,
+    attacks: u64,
+    effective_to_hit: u8,
+    mortal_damage: str,
+    attack_variance: Option<VarianceStep>,
+    include_ward: bool,
+    stop_after_wound: bool,
+    given_hits: Option<Vec<u8>>,
+) -> CombatResult {
+    let target: u8 = if effective_to_hit < 2u8 { 2u8 } else { effective_to_hit }
+    let rolls = given_or_rolled(given_hits, mut rng, attacks)
+    let hits = 0u64
+    let hit_rolls = Vec.with_capacity<DiceRoll>(rolls.len())
+    for roll in rolls {
+        let success = roll >= target
+        if success { hits += 1u64 }
+        hit_rolls.push(DiceRoll { value: roll, success, is_crit: roll == 6u8 && success })
+    }
+    let hit_phase = PhaseResult {
+        phase: .Hit,
+        rolls: hit_rolls,
+        successes: hits,
+        failures: less(attacks, hits),
+        total_output: hits,
+        auto_fails: false,
+        skipped: false,
+        variance_step: attack_variance.clone(),
+        crit_extra_count: 0,
+    }
+
+    let (damage_rolls_out, damage_variance, total_damage) = roll_damage(mut rng, mortal_damage, hits)
+
+    if stop_after_wound {
+        let phases = Vec.with_capacity<PhaseResult>(5u64)
+        phases.push(hit_phase)
+        phases.push(make_skipped(.Wound))
+        phases.push(make_skipped(.Save))
+        phases.push(PhaseResult { phase: .Damage, rolls: Vec.new<DiceRoll>(), successes: 0, failures: 0, total_output: 0, auto_fails: false, skipped: true, variance_step: Option.None, crit_extra_count: total_damage })
+        phases.push(make_skipped(.Ward))
+        return CombatResult {
+            phases,
+            final_damage: 0,
+            mortal_wounds: total_damage,
+            stopped_after_wound: true,
+            total_hits: hits,
+            total_wounds: 0,
+        }
+    }
+
+    let damage_phase = PhaseResult {
+        phase: .Damage,
+        rolls: damage_rolls_out,
+        successes: total_damage,
+        failures: 0,
+        total_output: total_damage,
+        auto_fails: false,
+        skipped: false,
+        variance_step: damage_variance,
+        crit_extra_count: 0,
+    }
+    let phases = Vec.with_capacity<PhaseResult>(5u64)
+    phases.push(hit_phase)
+    phases.push(make_skipped(.Wound))
+    phases.push(make_skipped(.Save))
+    phases.push(damage_phase)
+
+    let final_damage = total_damage
+    if include_ward && total_damage > 0u64 {
+        if defender.ward is .Some(raw_ward) {
+            let ward_target: u8 = if raw_ward < 2u8 { 2u8 } else { raw_ward }
+            let ward_result = resolve_ward(mut rng, total_damage, ward_target)
+            final_damage = ward_result.final_damage
+            phases.push(PhaseResult {
+                phase: .Ward,
+                rolls: ward_result.rolls,
+                successes: ward_result.wounds_saved,
+                failures: total_damage - ward_result.wounds_saved,
+                total_output: final_damage,
+                auto_fails: false,
+                skipped: false,
+                variance_step: Option.None,
+                crit_extra_count: 0,
+            })
+        }
+    }
+    CombatResult {
+        phases,
+        final_damage,
+        mortal_wounds: total_damage,
+        stopped_after_wound: false,
+        total_hits: 0,
+        total_wounds: 0,
+    }
+}
+
+fn resolve_combat_with(
+    mut rng: std.rand.Rng,
+    defender: Unit,
+    weapon: Weapon,
+    num_models: u64,
+    has_champion: bool,
+    include_ward: bool,
+    stop_after_wound: bool,
+    defender_ethereal: bool,
+    hit_modifier: i8,
+    wound_modifier: i8,
+    rend_modifier: i8,
+    damage_modifier: i8,
+    attack_modifier: i8,
+    save_modifier: i8,
+    crit_effect_override: Option<CritEffect>,
+    given_hits: Option<Vec<u8>>,
+    given_wounds: Option<Vec<u8>>,
+) -> CombatResult {
+    let effective_to_hit = moved_target(weapon.to_hit, hit_modifier)
+    let effective_to_wound = moved_target(weapon.to_wound, wound_modifier)
+    let effective_damage = apply_modifier(weapon.damage, damage_modifier)
+    let effective_attack_str = apply_modifier(weapon.attack, attack_modifier)
+    let calc = compute_attacks(mut rng, num_models, has_champion, effective_attack_str)
+    let attacks = calc.attacks
+    let attack_variance = calc.variance
+
+    if weapon.mortal_on_hit {
+        return resolve_mortal_on_hit(mut rng, defender, weapon, attacks, effective_to_hit, weapon.damage, attack_variance, include_ward, stop_after_wound, given_hits)
+    }
+
+    let hit_dice = given_or_rolled(given_hits, mut rng, attacks)
+    let hit_res = resolve_hits_given(weapon, effective_to_hit, effective_damage, crit_effect_override, mut rng, hit_dice.view_of())
+    let hit_successes = hit_res.hits + hit_res.auto_wounds + hit_res.extra_hits
+    let hit_phase = PhaseResult {
+        phase: .Hit,
+        rolls: hit_res.rolls,
+        successes: hit_successes,
+        failures: less(attacks, hit_successes),
+        total_output: hit_successes,
+        auto_fails: false,
+        skipped: false,
+        variance_step: attack_variance.clone(),
+        crit_extra_count: hit_res.extra_hits,
+    }
+
+    let wounds_to_roll = hit_res.hits + hit_res.extra_hits
+    let wounds = 0u64
+    let wound_rolls = Vec.new<DiceRoll>()
+    if wounds_to_roll > 0u64 {
+        let wound_dice = given_or_rolled(given_wounds, mut rng, wounds_to_roll)
+        let wr = resolve_wounds_given(effective_to_wound, wound_dice.view_of())
+        wounds = wr.successes
+        wound_rolls = wr.rolls
+    }
+    let total_wounds = wounds + hit_res.auto_wounds
+    let wound_phase = PhaseResult {
+        phase: .Wound,
+        rolls: wound_rolls,
+        successes: wounds,
+        failures: less(wounds_to_roll, wounds),
+        total_output: total_wounds,
+        auto_fails: false,
+        skipped: false,
+        variance_step: Option.None,
+        crit_extra_count: hit_res.auto_wounds,
+    }
+
+    if stop_after_wound {
+        let save_phase = PhaseResult {
+            phase: .Save,
+            rolls: Vec.new<DiceRoll>(),
+            successes: 0,
+            failures: 0,
+            total_output: 0,
+            auto_fails: false,
+            skipped: true,
+            variance_step: Option.None,
+            crit_extra_count: 0,
+        }
+        let damage_phase = PhaseResult {
+            phase: .Damage,
+            rolls: Vec.new<DiceRoll>(),
+            successes: 0,
+            failures: 0,
+            total_output: 0,
+            auto_fails: false,
+            skipped: true,
+            variance_step: Option.None,
+            crit_extra_count: hit_res.mortal_wounds,
+        }
+        let ward_phase = PhaseResult {
+            phase: .Ward,
+            rolls: Vec.new<DiceRoll>(),
+            successes: 0,
+            failures: 0,
+            total_output: 0,
+            auto_fails: false,
+            skipped: true,
+            variance_step: Option.None,
+            crit_extra_count: 0,
+        }
+        let phases = Vec.with_capacity<PhaseResult>(5u64)
+        phases.push(hit_phase)
+        phases.push(wound_phase)
+        phases.push(save_phase)
+        phases.push(damage_phase)
+        phases.push(ward_phase)
+        return CombatResult {
+            phases,
+            final_damage: 0,
+            mortal_wounds: hit_res.mortal_wounds,
+            stopped_after_wound: true,
+            total_hits: hit_successes,
+            total_wounds,
+        }
+    }
+
+    let save_target = calculate_save_target_with(defender.save, weapon.rend, rend_modifier, defender_ethereal, save_modifier)
+    let unsaved = 0u64
+    let save_rolls = Vec.new<DiceRoll>()
+    let auto_fails = false
+    if total_wounds > 0u64 {
+        let sr = resolve_save(mut rng, save_target, total_wounds)
+        unsaved = sr.unsaved
+        save_rolls = sr.rolls
+        auto_fails = sr.auto_fails
+    }
+    let save_phase = PhaseResult {
+        phase: .Save,
+        rolls: save_rolls,
+        successes: unsaved,
+        failures: total_wounds - unsaved,
+        total_output: unsaved,
+        auto_fails,
+        skipped: false,
+        variance_step: Option.None,
+        crit_extra_count: 0,
+    }
+
+    let (damage_rolls_out, damage_variance, normal_damage) = roll_damage(mut rng, effective_damage, unsaved)
+    let total_damage = normal_damage + hit_res.mortal_wounds
+    let damage_phase = PhaseResult {
+        phase: .Damage,
+        rolls: damage_rolls_out,
+        successes: total_damage,
+        failures: 0,
+        total_output: total_damage,
+        auto_fails: false,
+        skipped: false,
+        variance_step: damage_variance,
+        crit_extra_count: hit_res.mortal_wounds,
+    }
+    let phases = Vec.with_capacity<PhaseResult>(5u64)
+    phases.push(hit_phase)
+    phases.push(wound_phase)
+    phases.push(save_phase)
+    phases.push(damage_phase)
+    let final_damage = total_damage
+    if include_ward && total_damage > 0u64 {
+        if defender.ward is .Some(raw_ward) {
+            let ward_target: u8 = if raw_ward < 2u8 { 2u8 } else { raw_ward }
+            let ward_result = resolve_ward(mut rng, total_damage, ward_target)
+            final_damage = ward_result.final_damage
+            phases.push(PhaseResult {
+                phase: .Ward,
+                rolls: ward_result.rolls,
+                successes: ward_result.wounds_saved,
+                failures: total_damage - ward_result.wounds_saved,
+                total_output: final_damage,
+                auto_fails: false,
+                skipped: false,
+                variance_step: Option.None,
+                crit_extra_count: 0,
+            })
+        }
+    }
+    CombatResult {
+        phases,
+        final_damage,
+        mortal_wounds: hit_res.mortal_wounds,
+        stopped_after_wound: false,
+        total_hits: 0,
+        total_wounds: 0,
+    }
+}
+
+pub fn effective_hit_modifier(entered: i8, all_out_attack: bool) -> i8 {
+    let raw = entered.to_i16() + (if all_out_attack { 1i16 } else { 0i16 })
+    let clamped: i16 = if raw < -1i16 { -1i16 } else if raw > 1i16 { 1i16 } else { raw }
+    clamped.to_i8()
+}
+
+pub fn AttackSetup.modifiers_for(setup: AttackSetup, weapon: Weapon) -> Modifiers {
+    let m = setup.modifiers
+    if !weapon.companion { return m }
+    Modifiers {
+        hit: std.num.min<i8>(m.hit, 0i8),
+        wound: std.num.min<i8>(m.wound, 0i8),
+        rend: std.num.min<i8>(m.rend, 0i8),
+        damage: std.num.min<i8>(m.damage, 0i8),
+        attacks: std.num.min<i8>(m.attacks, 0i8),
+        save: m.save,
+    }
+}
+
+pub fn AttackSetup.hit_modifier_for(setup: AttackSetup, weapon: Weapon) -> i8 {
+    let hit = setup.modifiers_for(weapon).hit
+    effective_hit_modifier(hit, setup.all_out_attack)
+}
+
+priv fn AttackSetup.crit_override_for(setup: AttackSetup, weapon: Weapon) -> Option<CritEffect> {
+    if weapon.companion || weapon.mortal_on_hit { return Option.None }
+    setup.crit_override
+}
+
+pub fn AttackSetup.hit_target(setup: AttackSetup, weapon: Weapon) -> u8 {
+    moved_target(weapon.to_hit, setup.hit_modifier_for(weapon))
+}
+
+pub fn AttackSetup.wound_target(setup: AttackSetup, weapon: Weapon) -> u8 {
+    moved_target(weapon.to_wound, setup.modifiers_for(weapon).wound)
+}
+
+pub fn AttackSetup.crit_effect(setup: AttackSetup, weapon: Weapon) -> Option<CritEffect> {
+    if weapon.mortal_on_hit { return Option.None }
+    let over = setup.crit_override_for(weapon)
+    if over is .Some(c) { return Option.Some(c) }
+    weapon.crit_hit
+}
+
+pub fn AttackSetup.save_target(setup: AttackSetup, weapon: Weapon) -> u8 {
+    calculate_save_target_with(setup.target.save, weapon.rend, setup.modifiers_for(weapon).rend, setup.target.ignores_rend, setup.modifiers.save)
+}
+
+pub fn AttackSetup.roll(setup: AttackSetup, mut rng: std.rand.Rng) -> Vec<CombatResult> {
+    let ward: Option<u8> = if setup.target.ward < 7u8 { Option.Some(setup.target.ward) } else { Option.None }
+    let defender = Unit { id: "", name: "Target", faction: "", save: setup.target.save, ward, weapons: Vec.new<Weapon>() }
+    let results = Vec.with_capacity<CombatResult>(setup.weapons.len())
+    for i in 0..setup.weapons.len() {
+        let (weapon, models) = setup.weapons[i]
+        let chosen = (setup.champion_weapons.get_cloned(i) ?? false) && (!weapon.companion || setup.all_weapons_companion)
+        let m = setup.modifiers_for(weapon)
+        let crit = setup.crit_override_for(weapon)
+        let res = resolve_combat_with(
+            mut rng,
+            defender,
+            weapon,
+            models,
+            chosen,
+            true,
+            setup.opponent_saves,
+            setup.target.ignores_rend,
+            setup.hit_modifier_for(weapon),
+            m.wound,
+            m.rend,
+            m.damage,
+            m.attacks,
+            m.save,
+            crit,
+            Option.None,
+            Option.None,
+        )
+        results.push(res)
+    }
+    results
+}
+
+pub fn AttackSetup.total(setup: AttackSetup, results: [CombatResult]) -> u64 {
+    let sum = 0u64
+    for i in 0..results.len() {
+        let r = results[i]
+        if setup.opponent_saves {
+            let mortal = if i < setup.weapons.len() { setup.weapons[i].0.mortal_on_hit } else { false }
+            if mortal { sum += r.mortal_wounds } else { sum += r.total_wounds }
+        } else {
+            sum += r.final_damage
+        }
+    }
+    sum
+}
+
+/// Work is split into this many parts, whatever the core count, so a seed always gives the same odds.
+const ODDS_PARTS: u64 = 16
+
+fn AttackSetup.sample(setup: AttackSetup, seed: u64, runs: u64) -> Vec<u64> {
+    let rng = std.rand.seeded(seed)
+    let totals = Vec.with_capacity<u64>(runs)
+    for _ in 0..runs {
+        let res = setup.roll(mut rng)
+        totals.push(setup.total(res.view_of()))
+    }
+    totals
+}
+
+/// Simulate `runs` attacks on every core.
+pub fn AttackSetup.odds(setup: AttackSetup, mut rng: std.rand.Rng, runs: u64) -> Odds needs { std.tasks.Tasks } {
+    let parts: Vec<(u64, u64)> = []
+    for i in 0..ODDS_PARTS { parts.push((rng.next(), runs * (i + 1) / ODDS_PARTS - runs * i / ODDS_PARTS)) }
+    let totals = Vec.with_capacity<u64>(runs)
+    for part in std.tasks.par_map(parts.view_of(), { p => setup.sample(p.0, p.1) }) {
+        for t in part { totals.push(t) }
+    }
+    totals.sort()
+    let sum = 0u64
+    for t in totals { sum += t }
+    let denom: u64 = if runs == 0u64 { 1u64 } else { runs }
+    let mean = sum.to_f64() / denom.to_f64()
+    let p25 = percentile_value(totals.view_of(), 0.25)
+    let p75 = percentile_value(totals.view_of(), 0.75)
+    let histogram = Vec.new<HistogramBin>()
+    let idx = 0u64
+    while idx < totals.len() {
+        let value = totals[idx]
+        let j = idx + 1u64
+        while j < totals.len() && totals[j] == value { j += 1u64 }
+        let count = j - idx
+        let pct = count.to_f64() / totals.len().to_f64() * 100.0
+        histogram.push(HistogramBin { value, count, percentage: pct })
+        idx = j
+    }
+    Odds { mean, p25, p75, histogram }
+}
+
+pub fn Odds.chance_of_at_least(odds: Odds, value: u64) -> f64 {
+    let total = 0.0f64
+    for bin in odds.histogram {
+        if bin.value >= value { total += bin.percentage }
+    }
+    total
+}
+
+pub fn Odds.percentile(odds: Odds, value: u64) -> f64 {
+    100.0 - (odds.chance_of_at_least(value) + odds.chance_of_at_least(value + 1u64)) / 2.0
+}

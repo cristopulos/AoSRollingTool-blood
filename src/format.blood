@@ -1,0 +1,212 @@
+/// Every sentence and label on screen, as plain text.
+namespace aosroller
+
+/// The entered modifier and, when different, its effective hit result.
+fn modifier_text(label: str, which: Modifier, value: i8, all_out: bool) -> str {
+    if which == Modifier.Hit {
+        let effective = effective_hit_modifier(value, all_out)
+        if effective != value { return "$label ${signed_str(value)} → ${signed_str(effective)}" }
+    }
+    if value == 0 { label.clone() } else { "$label ${signed_str(value)}" }
+}
+
+fn crit_name(crit: CritEffect) -> str {
+    match crit {
+        .AutoWound => "auto-wound",
+        .ExtraHit => "2 hits",
+        .MortalWounds => "mortal",
+    }
+}
+
+fn profile(w: Weapon) -> str {
+    let rend = if w.rend < 0 { -w.rend.to_i16() } else { w.rend.to_i16() }
+    let text = "${w.attack} atk  ${w.to_hit}+/${w.to_wound}+  rend $rend  ${w.damage} dmg"
+    if w.crit_hit is .Some(crit) { text.push("  crit ${crit_name(crit)}") }
+    if w.range is .Some(range) { text.push("  $range") }
+    if w.mortal_on_hit { text.push("  mortal on hit") }
+    if w.ability is .Some(ability) { text.push("  $ability") }
+    text
+}
+
+fn target_number(value: u8) -> str {
+    if value > 6 { "None" } else { "$value+" }
+}
+
+fn target_name(t: Target) -> str {
+    let name = target_number(t.save)
+    if t.ward < 7 { name.push(" / ${t.ward}+") }
+    if t.ignores_rend { name.push(" ignores rend") }
+    name
+}
+
+/// `x` with a fixed number of decimals.
+fn decimal(x: f64, places: u8) -> str {
+    let s = ""
+    std.text.push_f64(mut s, x, places)
+    s
+}
+
+/// "81st". Never 0th or 100th, as neither exists.
+fn ordinal(percentile: f64) -> str {
+    let rounded = percentile.round()
+    let n: u64 = if rounded < 1.0 { 1 } else if rounded > 99.0 { 99 } else { rounded.to_u64() }
+    let last = n % 10
+    let suffix = if n >= 11 && n <= 13 { "th" }
+        else if last == 1 { "st" }
+        else if last == 2 { "nd" }
+        else if last == 3 { "rd" }
+        else { "th" }
+    "$n$suffix"
+}
+
+fn count_of(n: u64, one: str, many: str) -> str {
+    if n == 1 { "$n $one" } else { "$n $many" }
+}
+
+/// "12 damage, 3 slain and 1 left over".
+fn damage_line(total: u64, health: u64) -> str {
+    let line = "$total damage"
+    if health > 0 {
+        let left = total % health
+        line.push(", ${total / health} slain")
+        if left > 0 { line.push(" and $left left over") }
+    }
+    line
+}
+
+fn opponent_save_lines(setup: AttackSetup, results: [CombatResult]) -> Vec<str> {
+    let lines: Vec<str> = []
+    let crit_mortal: u64 = 0
+    for i in 0..results.len() {
+        let weapon = setup.weapons[i].0
+        let result = results[i]
+        if weapon.mortal_on_hit {
+            lines.push("${result.mortal_wounds} mortal damage, ward only")
+            continue
+        }
+        let target = setup.save_target(weapon)
+        let save = if target > 6 { "no save possible" } else { "save on $target+" }
+        let damage = setup.modifiers_for(weapon).damage
+        let bonus = if damage == 0 { "" } else { signed_str(damage) }
+        lines.push("${result.total_wounds} wounds, $save, ${weapon.damage}$bonus damage each")
+        crit_mortal += result.mortal_wounds
+    }
+    if crit_mortal > 0 { lines.push("plus $crit_mortal mortal damage, ward only") }
+    lines
+}
+
+fn summary(results: [CombatResult]) -> str {
+    let attacks: u64 = 0
+    let hits: u64 = 0
+    let wounds: u64 = 0
+    let unsaved: u64 = 0
+    let warded: u64 = 0
+    let mortal: u64 = 0
+    for r in results {
+        mortal += r.mortal_wounds
+        for p in r.phases {
+            match p.phase {
+                .Hit => {
+                    attacks += p.rolls.len()
+                    // Mortal crits hit, but skip the wound roll and the save.
+                    for roll in p.rolls { if roll.success { hits += 1 } }
+                },
+                .Wound => { wounds += p.total_output },
+                .Save => { unsaved += p.total_output },
+                .Damage => {},
+                .Ward => { warded += p.successes },
+            }
+        }
+    }
+    let text = "$attacks attacks, $hits hits, $wounds wounds, $unsaved unsaved"
+    if mortal > 0 { text.push(", $mortal mortal damage") }
+    if warded > 0 { text.push(", $warded warded") }
+    text
+}
+
+/// One step of an attack in words.
+struct Step {
+    /// Index into the result's phases.
+    at: u64,
+    /// The step and what it needs, e.g. "Hit 3+".
+    label: str,
+    outcome: str,
+    /// What crits added, empty if nothing.
+    crits: str,
+}
+
+/// Explain each step that happened: successes, failures and the effect of crits.
+fn explain(setup: AttackSetup, weapon: Weapon, result: CombatResult) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for at in 0..result.phases.len() {
+        let phase = result.phases[at]
+        if phase.skipped { continue }
+        let rolled = phase.rolls.len()
+        let passed: u64 = 0
+        let sixes: u64 = 0
+        for r in phase.rolls {
+            if r.success { passed += 1 }
+            if r.is_crit { sixes += 1 }
+        }
+        let failed = rolled - passed
+        let extra = phase.crit_extra_count
+        let total = phase.total_output
+        let label = ""
+        let outcome = ""
+        let crits = ""
+        match phase.phase {
+            .Hit => {
+                label = "Hit ${setup.hit_target(weapon)}+"
+                outcome = "$passed hit, $failed missed"
+                if sixes > 0 && setup.crit_effect(weapon) is .Some(effect) {
+                    let what = match effect {
+                        .AutoWound => "wound automatically",
+                        .ExtraHit => "+${count_of(extra, "extra hit", "extra hits")}",
+                        .MortalWounds => "${result.mortal_wounds} mortal damage",
+                    }
+                    crits = "${count_of(sixes, "crit", "crits")}: $what"
+                }
+            },
+            .Wound => {
+                label = "Wound ${setup.wound_target(weapon)}+"
+                outcome = "$passed wounded, $failed failed"
+                if extra > 0 { crits = "+$extra from crits = $total" }
+            },
+            .Save => {
+                let target = setup.save_target(weapon)
+                if target > 6 {
+                    label = "No save"
+                    outcome = "$total unsaved"
+                } else {
+                    label = "Save $target+"
+                    outcome = "${phase.failures} saved, $total unsaved"
+                }
+            },
+            .Damage => {
+                label = "Damage"
+                outcome = if weapon.mortal_on_hit { "$total mortal damage" } else { "${total - extra} from unsaved wounds" }
+                if extra > 0 { crits = "+$extra mortal = $total" }
+            },
+            .Ward => {
+                label = "Ward ${setup.target.ward}+"
+                outcome = "$passed warded, $failed through"
+            },
+        }
+        // Nothing reached this step.
+        if rolled == 0 && total == 0 && crits.is_empty() { continue }
+        steps.push(Step { at, label, outcome, crits })
+    }
+    steps
+}
+
+/// Up to four rolls before the latest, newest first, or "" without any.
+fn earlier_line(rolls: [Rolled]) -> str {
+    let parts: Vec<str> = []
+    let i = rolls.len()
+    while i > 1 && parts.len() < 4 {
+        i -= 1
+        let r = rolls[i - 1]
+        parts.push("${r.setup.attacker} ${r.total}${if r.setup.opponent_saves { " wounds" } else { "" }}")
+    }
+    if parts.is_empty() { "" } else { "Earlier: ${std.text.join(parts, ", ")}" }
+}
